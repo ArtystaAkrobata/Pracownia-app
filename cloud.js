@@ -1,6 +1,18 @@
 (function(){
 'use strict';
 const KEY='manu_cloud_binding_v1';
+const AUTH_KEY='manu-supabase-auth-v1';
+const LOCAL_SESSION_KEY='manu-local-session-v2';
+const validOwner=id=>typeof id==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
+const fromStorage=key=>{try{return JSON.parse(localStorage.getItem(key)||'null')}catch(e){return null}};
+const bindingKey=id=>KEY+':account:'+id;
+function hasAuthRedirect(){
+ try{
+  const hash=new URLSearchParams(location.hash.slice(1)),query=new URLSearchParams(location.search);
+  return ['access_token','refresh_token','code','token_hash','error','error_code','type'].some(key=>hash.has(key)||query.has(key));
+ }catch(e){return true;}
+}
+const redirectPending=hasAuthRedirect();
 const config=window.MANU_CLOUD_CONFIG||{};
 const URL_PATTERN=/^https:\/\/[a-z0-9-]+\.supabase\.co\/?$/i;
 const validConfig=URL_PATTERN.test(String(config.url||'')) &&
@@ -15,16 +27,73 @@ const recoveryFromUrl=(()=>{
   return hash.get('type')==='recovery'||query.get('type')==='recovery';
  }catch(e){return false;}
 })();
-let timer=null,activeUserId=null,demoPaused=false;
+let timer=null,activeUserId=undefined,demoPaused=false;
+let accountGeneration=0,workspaceReady=false,workspacePromise=Promise.resolve(),hasObservedSession=false;
+const currentAccount=stamp=>workspaceReady&&stamp.generation===accountGeneration&&stamp.id===user?.id;
+const accountStamp=()=>({id:user?.id,generation:accountGeneration});
+const cloudAvailable=()=>workspaceReady&&!!client&&!!user&&!recoveryMode&&!demoStopped();
+function offlineSession(){
+ if(redirectPending)return null;
+ const saved=fromStorage(AUTH_KEY)?.user;
+ return validOwner(saved?.id)&&saved.id===fromStorage(LOCAL_SESSION_KEY)?saved:null;
+}
+function showAccount(event,next){
+ const verified=validOwner(next?.id)?next:null,id=verified?.id||null;
+ const changed=activeUserId!==id;
+ user=verified;
+ if(changed||event==='SIGNED_OUT')recoveryMode=false;
+ if(event==='PASSWORD_RECOVERY'||(verified&&recoveryFromUrl&&activeUserId===undefined))recoveryMode=true;
+ if(changed){
+  activeUserId=id;
+  const generation=++accountGeneration,legacy=fromStorage(KEY);
+  clearTimeout(timer);timer=null;ready=false;conflict=false;remote=null;binding=null;
+  errorText='';notice='';demoPaused=false;workspaceReady=false;
+  workspacePromise=(async()=>{
+   try{
+    const selected=await bridge.selectWorkspace(id,legacy);
+    if(generation!==accountGeneration||!selected)return;
+    workspaceReady=true;
+    if(recoveryMode){notice='Ustaw nowe hasło do konta MANU.';bridge?.openSettings?.();}
+    renderIfSettings(true);
+    bridge?.refreshHome?.();
+    queueInspection();
+   }catch(e){if(generation===accountGeneration){errorText=textError(e);renderIfSettings(true);}}
+  })();
+ }else if(workspaceReady){
+  if(event==='PASSWORD_RECOVERY'){notice='Ustaw nowe hasło do konta MANU.';clearTimeout(timer);bridge?.openSettings?.();}
+  renderIfSettings(event==='SIGNED_OUT'||event==='PASSWORD_RECOVERY');
+  bridge?.refreshHome?.();
+ }
+ return workspacePromise;
+}
+function acceptSession(event,next){
+ hasObservedSession=true;
+ if(event==='SIGNED_OUT'||validOwner(next?.id)){
+  try{localStorage.setItem(LOCAL_SESSION_KEY,JSON.stringify(next?.id||null));}catch(e){}
+ }
+ return showAccount(event,next);
+}
+function queueInspection(){
+ // Nie wykonuj operacji Supabase bezpośrednio z blokady onAuthStateChange.
+ setTimeout(()=>{if(cloudAvailable())void inspect();},0);
+}
+function finishOperation(stamp){
+ busy=false;
+ if(stamp.generation!==accountGeneration)queueInspection();
+ renderIfSettings();
+}
 const demoStopped=()=>demoPaused||!!bridge?.isDemo?.();
 
 const escape=s=>String(s??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;','\'':'&#39;'}[ch]));
-function readBinding(){
- try{return JSON.parse(localStorage.getItem(KEY)||'null')}catch(e){return null}
+function readBinding(id){
+ const key=bindingKey(id),raw=localStorage.getItem(key);
+ if(raw!==null)return fromStorage(key);
+ const legacy=fromStorage(KEY);
+ return legacy?.userId===id?legacy:null;
 }
-function storeBinding(revision,lastSaved){
- binding={userId:user.id,revision,lastSaved};
- try{localStorage.setItem(KEY,JSON.stringify(binding))}catch(e){
+function storeBinding(id,revision,lastSaved){
+ binding={userId:id,revision,lastSaved};
+ try{localStorage.setItem(bindingKey(id),JSON.stringify(binding))}catch(e){
   notice='Nie można zapisać informacji o synchronizacji na telefonie.';
  }
 }
@@ -32,10 +101,10 @@ function storeBinding(revision,lastSaved){
 function localRestored(){
  clearTimeout(timer);timer=null;
  ready=false;conflict=true;remote=null;binding=null;
- try{localStorage.removeItem(KEY)}catch(e){
+ try{if(user)localStorage.setItem(bindingKey(user.id),'null')}catch(e){
   console.warn('MANU: nie można wyczyścić powiązania chmury po przywróceniu',e);
  }
- notice='Przywrócono kopię na urządzeniu. Synchronizacja automatyczna została wstrzymana. Zachowaj obie kopie i ręcznie wybierz „Wyślij” lub „Pobierz”.';
+ notice='Przywrócono kopię w tym notesie. Synchronizacja automatyczna została wstrzymana. Zachowaj obie kopie i ręcznie wybierz „Wyślij” lub „Pobierz”.';
  renderIfSettings();
 }
 // Nie niszcz rozpoczętego formularza hasła podczas odświeżania sesji lub kontroli chmury.
@@ -62,9 +131,11 @@ function statusMarkup(){
  '<p class="muted small">Do uruchomienia logowania potrzebny jest projekt Supabase i publiczna konfiguracja. Najpierw pobierz kopię JSON w sekcji poniżej.</p></div>';
  let body='';
  if(!client){
-  body='<p>'+escape(errorText||'Inicjowanie bezpiecznego połączenia…')+'</p>';
+  body='<p>'+escape(errorText||(navigator.onLine===false?'Brak internetu. Otworzono lokalny notes.':'Inicjowanie bezpiecznego połączenia…'))+'</p>';
+ }else if(!workspaceReady){
+  body='<p>Otwieramy notes przypisany do konta…</p>';
  }else if(!user){
-  body='<p>Zaloguj się lub utwórz konto. Przed pierwszą synchronizacją zdecydujesz, którą kopię danych zachować.</p>'+
+  body='<p>Każde konto ma osobny notes. Dane zapisane bez logowania nie pojawią się automatycznie na koncie.</p>' +
   '<form id="cloud-auth-form" class="cloud-auth-form">'+
   '<label>E-mail<input name="email" type="email" autocomplete="email" required maxlength="254"></label>'+
   '<label>Hasło<input name="password" type="password" autocomplete="current-password" required minlength="8"></label>'+
@@ -98,7 +169,7 @@ function statusMarkup(){
   '<button type="button" class="btn secondary" data-action="cloud-check">Sprawdź synchronizację</button>'+
   '<button type="button" class="btn ghost" data-action="cloud-backup">Pobierz kopię chmury</button>'+
   '<button type="button" class="btn ghost" data-action="cloud-signout">Wyloguj się</button></div>'+
-  '<p class="muted tiny">„Wyślij” i „Pobierz” mogą zastąpić istniejące dane. Zapisz wcześniej kopie JSON obu wersji. Wylogowanie NIE ukrywa danych lokalnych przed innymi użytkownikami tego telefonu — nie testuj prawdziwych danych klientów na współdzielonym urządzeniu.</p>'+
+  '<p class="muted tiny">„Wyślij” i „Pobierz” mogą zastąpić istniejące dane. Zapisz wcześniej kopie JSON obu wersji. Wylogowanie zamyka notes konta bez usuwania zapisanych danych.</p>'+
   '<section class="cloud-profile" aria-label="Profil i zabezpieczenia konta">'+
   '<h4>Profil użytkownika</h4>'+
   '<p class="muted small">E-mail: <b>'+escape(user.email||'')+'</b></p>'+
@@ -152,14 +223,16 @@ function cloudReplacePrompt(direction,localSnapshot,remoteSnapshot,revision){
   +'\n\nKontynuować?';
 }
 
-async function fetchRemote(){
- if(!client||!user)throw Error('Zaloguj się ponownie.');
- const {data,error}=await client.from('manu_snapshots').select('payload,revision,updated_at').eq('user_id',user.id).maybeSingle();
+async function fetchRemote(stamp){
+ if(!currentAccount(stamp))throw Error('Zaloguj się ponownie.');
+ const {data,error}=await client.from('manu_snapshots').select('payload,revision,updated_at').eq('user_id',stamp.id).maybeSingle();
+ if(!currentAccount(stamp))return null;
  if(error)throw error;
  remote=data;
  return data;
 }
-async function applyRecord(row){
+async function applyRecord(row,stamp){
+ if(!currentAccount(stamp))return false;
  if(demoStopped())throw Error('W trybie DEMO synchronizacja jest wyłączona.');
  if(bridge?.isBackupApplying?.())throw Error('Trwa przywracanie lokalnej kopii. Nie pobrano danych z chmury.');
  if(!row||!bridge)throw Error('Brak kopii danych w chmurze.');
@@ -168,15 +241,19 @@ async function applyRecord(row){
  try{
   const expectedLastSaved=bridge.getState().lastSaved;
   await bridge.waitForWrites();
+  if(!currentAccount(stamp))return false;
   if(bridge.getState().lastSaved!==expectedLastSaved)throw Error('W trakcie pobierania chmury zmieniły się dane na telefonie. Sprawdź synchronizację ponownie.');
   const saved=await bridge.applyCloud(row.payload,expectedLastSaved);
+  if(!currentAccount(stamp))return false;
   if(!saved)throw Error('Lokalne dane zmieniły się w trakcie synchronizacji albo zapis nie powiódł się. Nie zastąpiono danych.');
-  storeBinding(row.revision,bridge.getState().lastSaved);
+  storeBinding(stamp.id,row.revision,bridge.getState().lastSaved);
   ready=true;conflict=false;errorText='';
+  return true;
  }finally{applying=false;}
 }
 async function inspect(){
- if(demoStopped()||!client||!user||busy)return;
+ if(!cloudAvailable()||busy)return;
+ const stamp=accountStamp();
  if(navigator.onLine===false){
   notice='Brak internetu. Dane pozostają lokalne. Sprawdzenie chmury nastąpi po powrocie połączenia.';
   renderIfSettings();
@@ -184,73 +261,78 @@ async function inspect(){
  }
  busy=true;
  try{
-  binding=readBinding();
-  const row=await fetchRemote();
-  if(demoStopped())return;
+  binding=readBinding(stamp.id);
+  const row=await fetchRemote(stamp);
+  if(!currentAccount(stamp)||demoStopped())return;
   // Po odpowiedzi serwera odczekaj na lokalne zapisy, zanim zdecydujesz o pobraniu nowszej wersji.
   await bridge.waitForWrites();
-  if(bridge?.isBackupApplying?.())return;
+  if(!currentAccount(stamp)||demoStopped()||bridge?.isBackupApplying?.())return;
   if(bridge.isStorageBlocked())throw Error('Lokalny zapis jest wstrzymany. Nie zmieniono danych z chmury.');
   ready=false;conflict=false;
-  if(binding?.userId===user.id){
+  if(row&&bridge.isWorkspaceEmpty?.()&&bridge.canReplace()){
+   if(await applyRecord(row,stamp))emit('Otworzono dane tego konta z chmury.');
+  }else if(binding?.userId===stamp.id){
    if(row&&row.revision===binding.revision){
     ready=true;
     if(bridge.getState().lastSaved!==binding.lastSaved)schedulePush();
    }else if(row && bridge.getState().lastSaved===binding.lastSaved && bridge.canReplace()){
-    await applyRecord(row);
-    emit('Pobrano nowsze dane z chmury.');
+    if(await applyRecord(row,stamp))emit('Pobrano nowsze dane z chmury.');
    }else{
     conflict=true;
     notice='Dane lokalne i w chmurze wymagają decyzji. Pobierz kopie JSON przed zmianą.';
    }
   }else{
-   notice=row?'Na tym urządzeniu są lokalne dane. Wybierz ręcznie wersję do zachowania.':'Chmura jest pusta. Możesz przesłać dane z tego urządzenia.';
+   notice=row?'Ten notes ma lokalny zapis. Wybierz ręcznie wersję do zachowania.':'Chmura tego konta jest pusta. Możesz przesłać dane z jego notesu.';
   }
-  errorText='';
- }catch(e){errorText=textError(e);ready=false;}
- finally{busy=false;renderIfSettings();}
+  if(currentAccount(stamp))errorText='';
+ }catch(e){if(currentAccount(stamp)){errorText=textError(e);ready=false;}}
+ finally{finishOperation(stamp);}
 }
 function schedulePush(){
- if(demoStopped()||!ready||conflict||!user||applying)return;
+ if(!cloudAvailable()||!ready||conflict||applying)return;
  clearTimeout(timer);
- timer=setTimeout(()=>{timer=null;void push(false)},1800);
+ const stamp=accountStamp();
+ timer=setTimeout(()=>{timer=null;if(currentAccount(stamp))void push(false)},1800);
 }
 async function push(manual){
- if(demoStopped()||!client||!user||busy)return;
+ if(!cloudAvailable()||busy)return;
+ const stamp=accountStamp();
  if(!manual && (!ready||conflict||binding?.userId!==user.id))return;
  if(navigator.onLine===false){notice='Brak sieci. Dane pozostają lokalnie do ponowienia synchronizacji.';renderIfSettings();return;}
  busy=true;
  try{
   await bridge.waitForWrites();
-  if(bridge?.isBackupApplying?.())return;
+  if(!currentAccount(stamp)||demoStopped()||bridge?.isBackupApplying?.())return;
   if(bridge.isStorageBlocked())throw Error('Lokalny zapis jest wstrzymany. Nie wysłano danych do chmury.');
-  const row=await fetchRemote();
-  if(demoStopped()||bridge?.isBackupApplying?.())return;
-  binding=readBinding();
+  const row=await fetchRemote(stamp);
+  if(!currentAccount(stamp)||demoStopped()||bridge?.isBackupApplying?.())return;
+  binding=readBinding(stamp.id);
   if(!manual && ((row?.revision||0)!==(binding?.revision||0)||binding?.userId!==user.id)){
    conflict=true;ready=false;
    throw Error('Chmura została zmieniona na innym urządzeniu. Najpierw wybierz, którą wersję zachować.');
   }
   if(manual && !window.confirm(cloudReplacePrompt('upload',bridge.getState(),row?.payload||null,row?.revision)))return;
-  if(demoStopped()||bridge?.isBackupApplying?.())return;
-  const snapshot=structuredClone(bridge.getState()),stamp=snapshot.lastSaved;
+  if(!currentAccount(stamp)||demoStopped()||bridge?.isBackupApplying?.())return;
+  const snapshot=structuredClone(bridge.getState()),savedAt=snapshot.lastSaved;
   let response;
   if(row){
    response=await client.from('manu_snapshots')
     .update({payload:snapshot,revision:row.revision+1,updated_at:new Date().toISOString()})
-    .eq('user_id',user.id).eq('revision',row.revision).select('revision').maybeSingle();
+    .eq('user_id',stamp.id).eq('revision',row.revision).select('revision').maybeSingle();
   }else{
    response=await client.from('manu_snapshots')
-    .insert({user_id:user.id,payload:snapshot,revision:1}).select('revision').maybeSingle();
+    .insert({user_id:stamp.id,payload:snapshot,revision:1}).select('revision').maybeSingle();
   }
+  if(!currentAccount(stamp))return;
   if(response.error)throw response.error;
   if(!response.data)throw Error('Wykryto równoczesną zmianę. Nie nadpisano drugiej wersji danych.');
   remote={revision:response.data.revision};
-  storeBinding(response.data.revision,stamp);
+  storeBinding(stamp.id,response.data.revision,savedAt);
   ready=true;conflict=false;errorText='';
   if(manual)emit('Dane zapisano w chmurze. Włączono automatyczną synchronizację.');
-  if(bridge.getState().lastSaved!==stamp)schedulePush();
+  if(bridge.getState().lastSaved!==savedAt)schedulePush();
  }catch(e){
+  if(!currentAccount(stamp))return;
   // Utrata sieci nie oznacza rozbieżności wersji. Lokalny zapis zostaje bez zmian.
   const networkError=navigator.onLine===false||/Failed to fetch|NetworkError|fetch failed|Load failed|Network request failed/i.test(String(e?.message||e));
   ready=false;
@@ -263,31 +345,33 @@ async function push(manual){
    errorText=textError(e);
   }
   if(manual)window.alert('Nie udało się zapisać w chmurze: '+(errorText||notice));
- }finally{busy=false;renderIfSettings();}
+ }finally{finishOperation(stamp);}
 }
 async function download(){
- if(demoStopped()||!client||!user||busy)return;
+ if(!cloudAvailable()||busy)return;
+ const stamp=accountStamp();
  busy=true;
  try{
   await bridge.waitForWrites();
-  if(bridge?.isBackupApplying?.())return;
+  if(!currentAccount(stamp)||demoStopped()||bridge?.isBackupApplying?.())return;
   if(bridge.isStorageBlocked())throw Error('Zapis lokalny jest wstrzymany. Nie pobrano chmury i nie zmieniono bazy.');
-  const row=await fetchRemote();
-  if(demoStopped()||bridge?.isBackupApplying?.())return;
+  const row=await fetchRemote(stamp);
+  if(!currentAccount(stamp)||demoStopped()||bridge?.isBackupApplying?.())return;
   if(!row){emit('Na koncie nie ma jeszcze danych do pobrania.');return;}
   const local=bridge.getState();
   if(!bridge.canReplace())throw Error('Zamknij otwarte formularze przed pobieraniem chmury.');
   if(!window.confirm(cloudReplacePrompt('download',local,row.payload,row.revision)))return;
-  await applyRecord(row);
-  emit('Pobrano dane z chmury. Automatyczna synchronizacja włączona.');
- }catch(e){errorText=textError(e);window.alert('Nie udało się pobrać: '+errorText)}
- finally{busy=false;renderIfSettings();}
+  if(await applyRecord(row,stamp))emit('Pobrano dane z chmury. Automatyczna synchronizacja włączona.');
+ }catch(e){if(currentAccount(stamp)){errorText=textError(e);window.alert('Nie udało się pobrać: '+errorText)}}
+ finally{finishOperation(stamp);}
 }
 async function cloudBackup(){
- if(demoStopped()||!client||!user||busy)return;
+ if(!cloudAvailable()||busy)return;
+ const stamp=accountStamp();
  busy=true;
  try{
-  const row=await fetchRemote();
+  const row=await fetchRemote(stamp);
+  if(!currentAccount(stamp))return;
   if(!row){emit('Nie ma jeszcze kopii w chmurze.');return;}
   const json=JSON.stringify(row.payload,null,2);
   const url=URL.createObjectURL(new Blob([json],{type:'application/json'}));
@@ -295,27 +379,28 @@ async function cloudBackup(){
   document.body.appendChild(link);link.click();link.remove();
   setTimeout(()=>URL.revokeObjectURL(url),4000);
   emit('Przygotowano kopię z chmury. Sprawdź folder Pobrane.');
- }catch(e){errorText=textError(e);window.alert(errorText)}
- finally{busy=false;renderIfSettings();}
+ }catch(e){if(currentAccount(stamp)){errorText=textError(e);window.alert(errorText)}}
+ finally{finishOperation(stamp);}
 }
 async function signOut(){
- if(!client||busy)return;
- if(!window.confirm('Wylogować się z MANU?\n\nUwaga: projekty, klienci i uczestnicy zapisani lokalnie POZOSTANĄ na tym telefonie. Każdy, kto ma dostęp do urządzenia, może je zobaczyć także po wylogowaniu.\n\nNa współdzielonym telefonie używaj tylko trybu DEMO.\n\nKontynuować?'))return;
+ if(!client||busy||!workspaceReady)return;
+ if(!window.confirm('Wylogować się z MANU? Notes tego konta zostanie zamknięty bez usuwania danych.'))return;
  clearTimeout(timer);ready=false;busy=true;
  try{
-  const {error}=await client.auth.signOut();if(error)throw error;
-  user=null;remote=null;conflict=false;notice='Wylogowano. Lokalna baza nie została usunięta.';
+  const {error}=await client.auth.signOut({scope:'local'});if(error)throw error;
+  if(user)await acceptSession('SIGNED_OUT',null);
+  else await workspacePromise;
+  if(!user){notice='Wylogowano. Dane pozostają zapisane w notesie konta.';bridge?.openSettings?.();}
  }catch(e){errorText=textError(e);window.alert(errorText)}
- finally{busy=false;renderIfSettings();}
+ finally{busy=false;renderIfSettings(true);if(cloudAvailable())queueInspection();}
 }
 async function authSubmit(event){
  event.preventDefault();
- if(!client||busy)return;
+ if(!client||busy||!workspaceReady||user)return;
  const form=event.target;
  const email=String(form.elements.email.value||'').trim(),password=String(form.elements.password.value||'');
  const mode=event.submitter?.value||'login';
  if(!email||password.length<8){window.alert('Podaj e-mail i hasło mające co najmniej 8 znaków.');return;}
- let shouldInspect=false;
  busy=true;
  try{
   const result=mode==='register'?
@@ -324,10 +409,9 @@ async function authSubmit(event){
   if(result.error)throw result.error;
   form.elements.password.value='';
   if(mode==='register'&&!result.data?.session)emit('Sprawdź pocztę i potwierdź adres e-mail. Następnie zaloguj się.');
-  else{user=result.data?.user||result.data?.session?.user||user;emit('Zalogowano. Sprawdź wersje danych przed synchronizacją.');shouldInspect=true;}
-  errorText='';
+  else if(!workspaceReady)await workspacePromise;
  }catch(e){errorText=textError(e);window.alert(errorText)}
- finally{busy=false;renderIfSettings(true);if(shouldInspect)void inspect();}
+ finally{busy=false;renderIfSettings(true);if(cloudAvailable())queueInspection();}
 }
 
 function checkNewPassword(form){
@@ -338,7 +422,7 @@ function checkNewPassword(form){
  return password;
 }
 async function requestPasswordReset(email){
- if(!client||busy)return;
+ if(!client||busy||!workspaceReady)return;
  const normalized=String(email||'').trim();
  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)){
   window.alert('Wpisz poprawny adres e-mail w formularzu logowania.');return;
@@ -355,108 +439,108 @@ async function requestPasswordReset(email){
 }
 async function saveProfile(event){
  event.preventDefault();
- if(!client||!user||busy)return;
+ if(!client||!user||!workspaceReady||busy)return;
  const form=event.target;
  const name=String(form.elements.displayName.value||'').trim().replace(/\s+/g,' ').slice(0,48);
  if(!name){window.alert('Podaj nazwę profilu.');return;}
+ const stamp=accountStamp();
  busy=true;
  try{
   const {data,error}=await client.auth.updateUser({data:{display_name:name}});
+  if(!currentAccount(stamp))return;
   if(error)throw error;
   user=data.user||user;errorText='';
   emit('Zapisano nazwę profilu.');
   bridge?.refreshHome?.();
- }catch(e){errorText=textError(e);window.alert('Nie udało się zapisać profilu: '+errorText);}
- finally{busy=false;renderIfSettings(true);}
+ }catch(e){if(currentAccount(stamp)){errorText=textError(e);window.alert('Nie udało się zapisać profilu: '+errorText);}}
+ finally{finishOperation(stamp);renderIfSettings(true);}
 }
 async function changePassword(event){
  event.preventDefault();
- if(!client||!user||busy)return;
+ if(!client||!user||!workspaceReady||busy)return;
  const form=event.target;
  const newPassword=checkNewPassword(form);
  if(!newPassword)return;
  const currentPassword=String(form.elements.current.value||'');
  if(!currentPassword){window.alert('Podaj obecne hasło.');return;}
  if(currentPassword===newPassword){window.alert('Nowe hasło musi różnić się od dotychczasowego.');return;}
+ const stamp=accountStamp();
  busy=true;
  try{
   const {error}=await client.auth.updateUser({password:newPassword,current_password:currentPassword});
+  if(!currentAccount(stamp))return;
   if(error)throw error;
   form.reset();errorText='';
   emit('Hasło zostało zmienione. Używaj nowego hasła przy kolejnym logowaniu.');
- }catch(e){errorText=textError(e);window.alert('Nie udało się zmienić hasła: '+errorText);}
- finally{busy=false;renderIfSettings(true);}
+ }catch(e){if(currentAccount(stamp)){errorText=textError(e);window.alert('Nie udało się zmienić hasła: '+errorText);}}
+ finally{finishOperation(stamp);renderIfSettings(true);}
 }
 async function finishRecovery(event){
  event.preventDefault();
- if(!client||!user||!recoveryMode||busy)return;
+ if(!client||!user||!workspaceReady||!recoveryMode||busy)return;
  const form=event.target;
  const newPassword=checkNewPassword(form);
  if(!newPassword)return;
  let completed=false;
+ const stamp=accountStamp();
  busy=true;
  try{
   const {error}=await client.auth.updateUser({password:newPassword});
+  if(!currentAccount(stamp))return;
   if(error)throw error;
   form.reset();recoveryMode=false;errorText='';completed=true;
   emit('Nowe hasło zapisano. Konto jest ponownie dostępne.');
- }catch(e){errorText=textError(e);window.alert('Nie udało się zapisać hasła: '+errorText);}
- finally{busy=false;renderIfSettings(true);if(completed)void inspect();}
+ }catch(e){if(currentAccount(stamp)){errorText=textError(e);window.alert('Nie udało się zapisać hasła: '+errorText);}}
+ finally{finishOperation(stamp);if(completed)queueInspection();}
 }
 function loadLibrary(){
  return new Promise((resolve,reject)=>{
   if(window.supabase?.createClient){resolve();return;}
   const script=document.createElement('script');
+  const bail=setTimeout(()=>{script.remove();reject(Error('Nie udało się połączyć z usługą kont.'));},4500);
   script.src='https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2';
-  script.onload=()=>window.supabase?.createClient?resolve():reject(Error('Nie załadowano biblioteki chmury.'));
-  script.onerror=()=>reject(Error('Nie można pobrać biblioteki chmury. Sprawdź internet.'));
+  script.onload=()=>{clearTimeout(bail);window.supabase?.createClient?resolve():reject(Error('Nie załadowano biblioteki chmury.'));};
+  script.onerror=()=>{clearTimeout(bail);reject(Error('Nie można pobrać biblioteki chmury. Sprawdź internet.'));};
   document.head.appendChild(script);
  });
 }
-async function init(callbacks){
- bridge=callbacks;
- if(!validConfig)return;
+let connecting=false;
+async function connect(){
+ if(!validConfig||client||connecting)return;
+ connecting=true;
  try{
   await loadLibrary();
   client=window.supabase.createClient(config.url.replace(/\/$/,''),config.publishableKey,{
-   auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true,storageKey:'manu-supabase-auth-v1'}
+   auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true,storageKey:AUTH_KEY}
   });
   client.auth.onAuthStateChange((event,session)=>{
-   const next=session?.user||null;
-   const accountChanged=!!next&&next.id!==activeUserId;
-   if(event==='SIGNED_OUT'){
-    user=null;activeUserId=null;ready=false;conflict=false;remote=null;recoveryMode=false;
-   }else if(next){
-    user=next;
-    if(event==='PASSWORD_RECOVERY'){
-     recoveryMode=true;
-     notice='Ustaw nowe hasło do konta MANU.';
-     bridge?.openSettings?.();
-    }
-    if(activeUserId!==next.id){
-     activeUserId=next.id;ready=false;conflict=false;
-     if(!recoveryMode)void inspect();
-    }
-   }
-   if(['SIGNED_IN','SIGNED_OUT','PASSWORD_RECOVERY','USER_UPDATED','INITIAL_SESSION'].includes(event)){
-    renderIfSettings(event==='SIGNED_OUT'||event==='PASSWORD_RECOVERY'||accountChanged);
-    bridge?.refreshHome?.();
-   }
+   // Return synchronously. No awaited call to Supabase from its auth callback.
+   void acceptSession(event,session?.user||null);
   });
-  const result=await client.auth.getUser();
-  if(result.error)throw result.error;
-  user=result.data?.user||null;activeUserId=user?.id||null;
-  bridge?.refreshHome?.();
-  if(recoveryFromUrl && user){
-   recoveryMode=true;
-   bridge?.openSettings?.();
+  const result=await client.auth.getSession();
+  if(!hasObservedSession)await acceptSession('INITIAL_SESSION',result.data?.session?.user||null);
+  if(result.error&&workspaceReady){errorText=textError(result.error);renderIfSettings();}
+ }catch(e){
+  if(!hasObservedSession){client=null;if(!workspaceReady)await showAccount('LOCAL_FALLBACK',offlineSession());}
+  errorText=textError(e);renderIfSettings();
+ }finally{connecting=false;}
+}
+async function init(callbacks){
+ bridge=callbacks;
+ if(!validConfig){await showAccount('LOCAL_FALLBACK',null);return;}
+ // An offline start may reopen only the last signed-in account, never the legacy shared slot.
+ if(navigator.onLine===false){
+  await showAccount('LOCAL_FALLBACK',offlineSession());
+ }else void connect();
+ window.addEventListener('online',()=>{if(!client)void connect();else queueInspection()});
+ // If auth storage changes while the library is unavailable, close the previous offline workspace.
+ window.addEventListener('storage',event=>{
+  if(!client&&(event.key===AUTH_KEY||event.key===LOCAL_SESSION_KEY||event.key===null)){
+   void showAccount('LOCAL_FALLBACK',offlineSession());
   }
-  if(user&&!recoveryMode)void inspect();
-  // Najpierw odczytaj stan chmury; nie wysyłaj w ciemno zmian wykonanych offline.
-  window.addEventListener('online',()=>{if(user&&!recoveryMode)void inspect()});
-  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&user)void inspect()});
-  setInterval(()=>{if(user&&document.visibilityState==='visible')void inspect()},90000);
- }catch(e){errorText=textError(e);renderIfSettings();}
+ });
+ document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible'&&user)queueInspection()});
+ setInterval(()=>{if(user&&document.visibilityState==='visible')queueInspection()},90000);
 }
 document.addEventListener('toggle',event=>{
  const el=event.target;
@@ -474,7 +558,7 @@ document.addEventListener('submit',event=>{
 
 const GALLERY_BUCKET='manu-gallery';
 function galleryConnected(){
- return !demoStopped()&&!!client&&!!user&&ready&&!conflict&&binding?.userId===user.id;
+ return cloudAvailable()&&ready&&!conflict&&binding?.userId===user.id;
 }
 function galleryEnsureReady(){
  if(!client||!user)throw Error('Zaloguj się do MANU, aby używać prywatnej galerii.');
@@ -491,16 +575,18 @@ function galleryValidatePath(path){
 }
 async function galleryUpload(projectId,blob){
  galleryEnsureReady();
+ const stamp=accountStamp();
  const name=String(projectId||'');
  if(!/^[a-zA-Z0-9_-]{1,120}$/.test(name))throw Error('Nieprawidłowy projekt.');
  if(!(blob instanceof Blob)||blob.type!=='image/jpeg'||blob.size<=0||blob.size>5242880){
   throw Error('Zdjęcie musi być zapisane jako JPEG i mieć maksymalnie 5 MB.');
  }
  const id=crypto.randomUUID();
- const path=user.id+'/'+name+'/'+id+'.jpg';
+ const path=stamp.id+'/'+name+'/'+id+'.jpg';
  const {error}=await client.storage.from(GALLERY_BUCKET).upload(path,blob,{
   contentType:'image/jpeg',cacheControl:'3600',upsert:false
  });
+ if(!currentAccount(stamp))throw Error('Konto MANU zostało zmienione.');
  if(error){
   if(/bucket not found|not found|does not exist/i.test(String(error.message||'')))
    throw Error('Nie uruchomiono jeszcze magazynu zdjęć. Wykonaj kod supabase/manu_gallery.sql w SQL Editor.');
@@ -509,12 +595,14 @@ async function galleryUpload(projectId,blob){
  return {id,path,size:blob.size};
 }
 async function galleryUrls(paths){
- if(!client||!user||navigator.onLine===false)return {};
+ if(!cloudAvailable()||navigator.onLine===false)return {};
+ const stamp=accountStamp();
  const unique=[...new Set((Array.isArray(paths)?paths:[]).filter(p=>{
   try{return galleryValidatePath(p)&&true}catch(e){return false}
  }))].slice(0,100);
  if(!unique.length)return {};
  const {data,error}=await client.storage.from(GALLERY_BUCKET).createSignedUrls(unique,1800);
+ if(!currentAccount(stamp))return {};
  if(error)throw error;
  return Object.fromEntries((data||[]).map((item,i)=>[unique[i],item?.signedUrl||'']));
 }
@@ -529,7 +617,7 @@ window.MANUCloud={
  init,markup:statusMarkup,
  isBusy:()=>busy,
  pauseForDemo:()=>{demoPaused=true;clearTimeout(timer);timer=null;},
- resumeAfterDemo:()=>{demoPaused=false;if(user&&!recoveryMode)void inspect();},
+ resumeAfterDemo:()=>{demoPaused=false;queueInspection();},
  galleryConnected,galleryUpload,galleryUrls,galleryRemove,
  displayName:()=>String(user?.user_metadata?.display_name||'').trim().slice(0,48),
  localSaved:()=>{if(!applying&&!demoStopped())schedulePush()},

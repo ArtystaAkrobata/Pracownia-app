@@ -42,9 +42,11 @@ function boot(snapshot = {version: 18, projects: [], tasks: []}) {
     window, document,
     crypto: {randomUUID: () => 'test-' + (++seq)},
     navigator: {onLine: true},
-    location: {search: '', protocol: 'https:'},
+    location: {search: '', hash: '', protocol: 'https:'},
+    setTimeout,clearTimeout,
     localStorage: {
       getItem: key => persisted.has(key) ? persisted.get(key) : null,
+      removeItem: key=>persisted.delete(key),
       setItem: (key,value) => {
         if (rejectWrites) throw Error('Testowy błąd pamięci lokalnej');
         persisted.set(key, String(value));
@@ -78,6 +80,7 @@ function boot(snapshot = {version: 18, projects: [], tasks: []}) {
     ' waitForWrites: () => writeQueue,',
     ' storageState: () => ({storageBlocked, pendingWrites, saveStatus}),',
     ' useLocalStorage: () => {dbAvailable=false;},',
+    ' switchWorkspace, workspaceKey, readRecovery, isWorkspaceEmpty:()=>!hasStoredSnapshot,',
     ' failRender: () => {render=()=>{throw Error("Testowy błąd interfejsu")};},',
     ' setPendingBackup: raw => {pendingBackup={snapshot:normalize(raw),mode:"restore",filename:"test.json"};},',
     ' setState: raw => { state = normalize(raw); },',
@@ -258,12 +261,12 @@ test('Zapis lokalny: kolejka zapisów i punkt przywracania mają poprawną treś
   const {api, persisted} = boot({version:18, projects:[job('pierwsza')], tasks:[]});
   api.useLocalStorage();
   assert.equal(await api.save(), true);
-  const one = JSON.parse(persisted.get('snapshot'));
+  const one = JSON.parse(persisted.get('snapshot:guest-v2'));
   assert.equal(one.projects[0].id, 'pierwsza');
   api.getState().projects.push(job('druga'));
   assert.equal(await api.save(), true);
-  const second = JSON.parse(persisted.get('snapshot'));
-  const previous = JSON.parse(persisted.get('safety-previous-v1'));
+  const second = JSON.parse(persisted.get('snapshot:guest-v2'));
+  const previous = JSON.parse(persisted.get('safety-previous-v1:guest-v2'));
   assert.equal(second.projects.length, 2);
   assert.equal(previous.projects.length, 1);
   assert.equal(api.getState().lastSaved, second.lastSaved);
@@ -273,14 +276,14 @@ test('Błąd zapisu: MANU nie nadpisuje poprzedniej kopii i blokuje kolejne zapi
   const {api, persisted, rejectWrites} = boot({version:18, projects:[job('a')], tasks:[]});
   api.useLocalStorage();
   assert.equal(await api.save(), true);
-  const original = persisted.get('snapshot');
+  const original = persisted.get('snapshot:guest-v2');
   api.getState().projects.push(job('b'));
   rejectWrites(true);
   assert.equal(await api.save(), false);
   assert.equal(api.storageState().storageBlocked, true);
-  assert.equal(persisted.get('snapshot'), original);
+  assert.equal(persisted.get('snapshot:guest-v2'), original);
   assert.equal(await api.save(), false);
-  assert.equal(persisted.get('snapshot'), original);
+  assert.equal(persisted.get('snapshot:guest-v2'), original);
   rejectWrites(false);
 });
 
@@ -288,10 +291,10 @@ test('Chmura: niepoprawna kopia jest odrzucana bez zmiany lokalnych danych', asy
   const {api, persisted} = boot({version:18, projects:[job('lokalna')], tasks:[]});
   api.useLocalStorage();
   await api.save();
-  const before = persisted.get('snapshot');
+  const before = persisted.get('snapshot:guest-v2');
   await assert.rejects(api.applyCloudSnapshot({version:18,projects:'błąd',tasks:[]}));
   assert.equal(api.getState().projects[0].id, 'lokalna');
-  assert.equal(persisted.get('snapshot'), before);
+  assert.equal(persisted.get('snapshot:guest-v2'), before);
 });
 
 test('Chmura: poprawny import zapisuje dane, poprzednią wersję i ten sam znacznik czasu', async () => {
@@ -300,8 +303,8 @@ test('Chmura: poprawny import zapisuje dane, poprzednią wersję i ten sam znacz
   await api.save();
   const imported={version:18,projects:[job('chmurowa')],tasks:[]};
   assert.equal(await api.applyCloudSnapshot(imported), true);
-  const persistedMain=JSON.parse(persisted.get('snapshot'));
-  const persistedOld=JSON.parse(persisted.get('safety-previous-v1'));
+  const persistedMain=JSON.parse(persisted.get('snapshot:guest-v2'));
+  const persistedOld=JSON.parse(persisted.get('safety-previous-v1:guest-v2'));
   assert.equal(api.getState().projects[0].id, 'chmurowa');
   assert.equal(persistedMain.projects[0].id, 'chmurowa');
   assert.equal(persistedOld.projects[0].id, 'lokalna');
@@ -312,11 +315,11 @@ test('Chmura: błąd zapisu nie może zastąpić danych widocznych w aplikacji',
   const {api, persisted, rejectWrites} = boot({version:18, projects:[job('bezpieczna')], tasks:[]});
   api.useLocalStorage();
   await api.save();
-  const before = persisted.get('snapshot');
+  const before = persisted.get('snapshot:guest-v2');
   rejectWrites(true);
   assert.equal(await api.applyCloudSnapshot({version:18,projects:[job('zdalna')],tasks:[]}), false);
   assert.equal(api.getState().projects[0].id, 'bezpieczna');
-  assert.equal(persisted.get('snapshot'), before);
+  assert.equal(persisted.get('snapshot:guest-v2'), before);
   assert.equal(api.storageState().storageBlocked, true);
 });
 
@@ -326,7 +329,7 @@ test('Przywrócenie JSON: ostatni zapis w stanie zgadza się z danymi na urządz
   await api.save();
   api.setPendingBackup({version:18, projects:[job('przywrocona')], tasks:[]});
   await api.applyBackup();
-  const saved=JSON.parse(persisted.get('snapshot'));
+  const saved=JSON.parse(persisted.get('snapshot:guest-v2'));
   assert.equal(api.getState().projects[0].id, 'przywrocona');
   assert.equal(saved.projects[0].id, 'przywrocona');
   assert.equal(api.getState().lastSaved, saved.lastSaved);
@@ -339,7 +342,7 @@ test('Zapis: błąd powiadomienia chmury nie unieważnia poprawnego zapisu lokal
   context.window.MANUCloud.localSaved = () => {throw Error('Chmura tymczasowo niedostępna');};
   assert.equal(await api.save(), true);
   assert.equal(api.storageState().storageBlocked, false);
-  assert.equal(JSON.parse(persisted.get('snapshot')).projects[0].id, 'lokalna');
+  assert.equal(JSON.parse(persisted.get('snapshot:guest-v2')).projects[0].id, 'lokalna');
 });
 
 test('Chmura: błąd odświeżenia ekranu nie cofa poprawnie zapisanych danych', async () => {
@@ -349,7 +352,7 @@ test('Chmura: błąd odświeżenia ekranu nie cofa poprawnie zapisanych danych',
   api.failRender();
   assert.equal(await api.applyCloudSnapshot({version:18,projects:[job('po')],tasks:[]}), true);
   assert.equal(api.getState().projects[0].id, 'po');
-  assert.equal(JSON.parse(persisted.get('snapshot')).projects[0].id, 'po');
+  assert.equal(JSON.parse(persisted.get('snapshot:guest-v2')).projects[0].id, 'po');
   assert.equal(api.storageState().storageBlocked, false);
 });
 
@@ -950,7 +953,7 @@ test('Etap 15.5: zapis nowej oferty jest zatwierdzony przed przejściem do podgl
  assert.equal(quote.items[0].quantity,2);
  assert.equal(quote.items[0].unitPrice,250);
  assert.equal(quote.discount,50);
- const saved=JSON.parse(persisted.get('snapshot'));
+ const saved=JSON.parse(persisted.get('snapshot:guest-v2'));
  assert.equal(saved.quotes.length,1);
  assert.equal(saved.quotes[0].number,quote.number);
  assert.equal(saved.quotes[0].clientAddress,'Łęczna');
@@ -962,14 +965,14 @@ test('Etap 15.5: błąd zapisu nowej wyceny nie udaje sukcesu ani nie zużywa nu
  const {api,persisted,rejectWrites,alerts,context}=boot({version:18,projects:[],tasks:[],quotes:[]});
  api.useLocalStorage();
  assert.equal(await api.save(),true);
- const before=persisted.get('snapshot');
+ const before=persisted.get('snapshot:guest-v2');
  const form=mockQuoteForm(quoteFields(),450);
  rejectWrites(true);
  await api.handleSubmit(form);
  assert.equal(form.saveButton.disabled,false);
  assert.equal(api.getState().quotes.length,0);
  assert.deepEqual(Object.keys(api.getState().quoteCounters),[]);
- assert.equal(persisted.get('snapshot'),before);
+ assert.equal(persisted.get('snapshot:guest-v2'),before);
  assert.match(alerts.at(-1),/Nie zapisano wyceny/);
  assert.equal(context.__lastModal,undefined);
 });
@@ -981,12 +984,12 @@ test('Etap 15.5: przy błędzie aktualizacji stara oferta i jej kwoty są zachow
  const {api,persisted,rejectWrites,alerts}=boot({version:18,projects:[],tasks:[],quotes:[source]});
  api.useLocalStorage();
  assert.equal(await api.save(),true);
- const before=JSON.stringify(api.getState().quotes[0]),stored=persisted.get('snapshot');
+ const before=JSON.stringify(api.getState().quotes[0]),stored=persisted.get('snapshot:guest-v2');
  const form=mockQuoteForm(quoteFields(),999,'q1');
  rejectWrites(true);
  await api.handleSubmit(form);
  assert.equal(JSON.stringify(api.getState().quotes[0]),before);
- assert.equal(persisted.get('snapshot'),stored);
+ assert.equal(persisted.get('snapshot:guest-v2'),stored);
  assert.match(alerts.at(-1),/Nie zapisano wyceny/);
 });
 
@@ -1004,7 +1007,7 @@ test('Etap 15.5: powielona oferta po zapisie ma nową numerację, oryginał bez 
  assert.equal(copy.number,'MANU-2026-002');
  assert.equal(copy.items[0].unitPrice,300);
  assert.equal(JSON.stringify(api.getState().quotes[0]),before);
- assert.equal(JSON.parse(persisted.get('snapshot')).quotes.length,2);
+ assert.equal(JSON.parse(persisted.get('snapshot:guest-v2')).quotes.length,2);
 });
 
 test('Etap 15.5: PDF i rozliczenie projektu są niezależne od zapisanej wyceny', () => {
@@ -1047,7 +1050,7 @@ test('Etap 16.1: raport kontroluje dane bez zapisywania lub modyfikacji pamięci
  const panel={innerHTML:''},button={disabled:false};
  nodes['#manu-security-audit']=panel;
  nodes['#manu-security-check']=button;
- const snapshot=persisted.get('snapshot'),previous=persisted.get('safety-previous-v1');
+ const snapshot=persisted.get('snapshot:guest-v2'),previous=persisted.get('safety-previous-v1:guest-v2');
  const before=JSON.stringify(api.getState());
  await api.runSecurityAudit();
  assert.equal(button.disabled,false);
@@ -1059,15 +1062,15 @@ test('Etap 16.1: raport kontroluje dane bez zapisywania lub modyfikacji pamięci
  assert.match(panel.innerHTML,/Przyznana/);
  assert.match(panel.innerHTML,/2 projektów/);
  assert.equal(JSON.stringify(api.getState()),before);
- assert.equal(persisted.get('snapshot'),snapshot);
- assert.equal(persisted.get('safety-previous-v1'),previous);
+ assert.equal(persisted.get('snapshot:guest-v2'),snapshot);
+ assert.equal(persisted.get('safety-previous-v1:guest-v2'),previous);
 });
 
 test('Etap 16.1: uszkodzony zapis zostaje pokazany jako błąd bez nadpisywania', async () => {
  const {api,context,nodes,persisted}=boot({version:18,projects:[job('safe')],tasks:[]});
  api.useLocalStorage();
  assert.equal(await api.save(),true);
- persisted.set('snapshot','{invalid data');
+ persisted.set('snapshot:guest-v2','{invalid data');
  context.navigator.storage={persisted:async()=>false};
  nodes['#manu-security-audit']={innerHTML:''};
  const stateBefore=JSON.stringify(api.getState());
@@ -1076,7 +1079,7 @@ test('Etap 16.1: uszkodzony zapis zostaje pokazany jako błąd bez nadpisywania'
  assert.match(output,/Wykryto problem wymagający uwagi/);
  assert.match(output,/Błąd/);
  assert.match(output,/Nieprzyznana/);
- assert.equal(persisted.get('snapshot'),'{invalid data');
+ assert.equal(persisted.get('snapshot:guest-v2'),'{invalid data');
  assert.equal(JSON.stringify(api.getState()),stateBefore);
 });
 
@@ -1190,7 +1193,7 @@ test('Etap 16.3: tryb demo odłącza prawdziwy notes i nie zapisuje testowych pr
   quotes:[{id:'real-q',number:'MANU-2026-001',title:'Wycena użytkownika',issued:'2026-11-04',
    items:[{description:'Lustro',quantity:1,unit:'szt.',unitPrice:200}]}]});
  api.useLocalStorage();assert.equal(await api.save(),true);
- const before=JSON.stringify(api.getState()),persistent=persisted.get('snapshot');
+ const before=JSON.stringify(api.getState()),persistent=persisted.get('snapshot:guest-v2');
  let pauses=0,resumes=0;
  context.window.MANUCloud={pauseForDemo:()=>{pauses++},resumeAfterDemo:()=>{resumes++},isBusy:()=>false};
  await api.beginDemo();
@@ -1201,12 +1204,12 @@ test('Etap 16.3: tryb demo odłącza prawdziwy notes i nie zapisuje testowych pr
  assert.doesNotMatch(JSON.stringify(api.getState()),/Moja własna realizacja|Wycena użytkownika/);
  api.getState().projects.push(job('demo-new',{title:'Przykładowa trzecia realizacja'}));
  assert.equal(await api.save(),true);
- assert.equal(persisted.get('snapshot'),persistent);
+ assert.equal(persisted.get('snapshot:guest-v2'),persistent);
  api.endDemo();
  assert.equal(api.getDemoStatus(),false);
  assert.equal(api.demoBanner(),'');
  assert.equal(JSON.stringify(api.getState()),before);
- assert.equal(persisted.get('snapshot'),persistent);
+ assert.equal(persisted.get('snapshot:guest-v2'),persistent);
  assert.equal(pauses,1);
  assert.equal(resumes,1);
 });
@@ -1214,7 +1217,7 @@ test('Etap 16.3: tryb demo odłącza prawdziwy notes i nie zapisuje testowych pr
 test('Etap 16.3: działanie chmurowe i import danych są zablokowane w demo',async()=>{
  const {api,context,persisted}=boot({version:18,projects:[job('real')],tasks:[]});
  api.useLocalStorage();await api.save();
- const before=persisted.get('snapshot');
+ const before=persisted.get('snapshot:guest-v2');
  const actions=[];
  context.window.MANUCloud={pauseForDemo:()=>{},resumeAfterDemo:()=>{},isBusy:()=>false,
   action:name=>actions.push(name)};
@@ -1223,7 +1226,7 @@ test('Etap 16.3: działanie chmurowe i import danych są zablokowane w demo',asy
   api.handleAction({dataset:{action:name}});
  }
  assert.equal(actions.length,0);
- assert.equal(persisted.get('snapshot'),before);
+ assert.equal(persisted.get('snapshot:guest-v2'),before);
  assert.equal(api.getState().projects.length,2);
  const html=api.demoSettingsPage();
  assert.doesNotMatch(html,/data-action="(?:cloud-upload|cloud-download|import|backup-apply|clear)"/);
@@ -1235,7 +1238,7 @@ test('Etap 16.3: działanie chmurowe i import danych są zablokowane w demo',asy
 test('Etap 16.3: szkic prawdziwego projektu nie jest czytany ani usuwany przez demo',async()=>{
  const {api,context,persisted}=boot({version:18,projects:[],tasks:[]});
  api.useLocalStorage();await api.save();
- const key='manu-new-project-draft-v1',raw=JSON.stringify({version:1,savedAt:Date.now(),fields:[],opened:[]});
+ const key='manu-new-project-draft-v1:guest-v2',raw=JSON.stringify({version:1,savedAt:Date.now(),fields:[],opened:[]});
  persisted.set(key,raw);
  assert.ok(api.readProjectDraft());
  context.window.MANUCloud={pauseForDemo:()=>{},resumeAfterDemo:()=>{},isBusy:()=>false};
@@ -1261,14 +1264,14 @@ test('Etap 16.3: sesja demo nie uruchamia się podczas aktywnej operacji chmury'
 test('Etap 16.3: chmura nie może nadpisać próbnego stanu w trybie demo',async()=>{
  const {api,context,persisted}=boot({version:18,projects:[job('real')],tasks:[]});
  api.useLocalStorage();await api.save();
- const backup=persisted.get('snapshot');
+ const backup=persisted.get('snapshot:guest-v2');
  context.window.MANUCloud={pauseForDemo:()=>{},resumeAfterDemo:()=>{},isBusy:()=>false};
  await api.beginDemo();
  const ids=api.getState().projects.map(p=>p.id);
  assert.equal(await api.applyCloudSnapshot({version:18,projects:[job('remote')],tasks:[]}),false);
  assert.equal(api.getState().projects.map(p=>p.id).join(','),ids.join(','));
  api.endDemo();
- assert.equal(persisted.get('snapshot'),backup);
+ assert.equal(persisted.get('snapshot:guest-v2'),backup);
 });
 
 test('Etap 16.3: przykład dla twórców zawiera warsztat, zlecenie, zadanie i wycenę',()=>{
@@ -1476,15 +1479,15 @@ test('MANU 3.29.0: przewodnik, zaproszenie i opinia obejmują Android i iOS',()=
 test('MANU 3.29.0: wersje ośmiu plików wymaganych do działania offline pozostają spójne',()=>{
  const index=fs.readFileSync(path.join(ROOT,'index.html'),'utf8');
  const worker=fs.readFileSync(path.join(ROOT,'service-worker.js'),'utf8');
- assert.match(appSource,/const APP_VERSION='3\.29\.3'/);
- assert.match(index,/app\.js\?v=3\.29\.3/);
- assert.match(index,/styles\.css\?v=3\.29\.3/);
- assert.match(worker,/CACHE_NAME='manu-app-v3\.29\.3'/);
- assert.match(worker,/app\.js\?v=3\.29\.3/);
- assert.match(worker,/styles\.css\?v=3\.29\.3/);
- assert.match(appSource,/cloud\.js\?v=3\.29\.3/);
- assert.match(appSource,/gallery\.js\?v=3\.29\.3/);
- assert.match(appSource,/templates\.js\?v=3\.29\.3/);
+ assert.match(appSource,/const APP_VERSION='3\.29\.4'/);
+ assert.match(index,/app\.js\?v=3\.29\.4/);
+ assert.match(index,/styles\.css\?v=3\.29\.4/);
+ assert.match(worker,/CACHE_NAME='manu-app-v3\.29\.4'/);
+ assert.match(worker,/app\.js\?v=3\.29\.4/);
+ assert.match(worker,/styles\.css\?v=3\.29\.4/);
+ assert.match(appSource,/cloud\.js\?v=3\.29\.4/);
+ assert.match(appSource,/gallery\.js\?v=3\.29\.4/);
+ assert.match(appSource,/templates\.js\?v=3\.29\.4/);
 });
 
 
@@ -1509,7 +1512,7 @@ test('MANU 3.29.1: iPhone PWA rozpoznaje osiem plików bez modyfikacji cache',as
  context.navigator.storage={persisted:async()=>true};
  let cacheOpens=0,cacheMatches=0;
  context.window.caches={
-  keys:async()=>['manu-app-v3.29.3'],
+  keys:async()=>['manu-app-v3.29.4'],
   open:async()=>{cacheOpens++;return {match:async()=>{cacheMatches++;return {ok:true}}};}
  };
  context.location.href='https://example.org/Pracownia-app/';
@@ -1634,4 +1637,215 @@ test('MANU 3.29.3: pola wyceny mobilnej dostają osobną responsywną siatkę',(
  assert.match(css,/@media\(max-width:690px\)\{\s*#quote-form \.quote-form-meta\{grid-template-columns:minmax\(0,1fr\)/);
  assert.match(css,/#quote-form \.quote-form-meta \.field select/);
  assert.match(css,/\.manu-settings-tile>summary/);
+});
+
+/* Etap 19 — dwa konta, jeden profil przeglądarki, bez usług produkcyjnych. */
+const ownerA='aaaaaaaa-0000-4000-8000-000000000001';
+const ownerB='bbbbbbbb-0000-4000-8000-000000000002';
+const oldData={version:18,projects:[job('wyłącznie-A')],tasks:[],lastSaved:'2026-11-15T21:00:00.000Z'};
+const oldBinding={userId:ownerA,lastSaved:oldData.lastSaved,revision:4};
+test('Konto B i gość nie wczytują lokalnego zapisu konta A, także przy starej wspólnej bazie',async()=>{
+ const {api,persisted}=boot();
+ api.useLocalStorage();
+ const raw=JSON.stringify(oldData);
+ persisted.set('snapshot',raw);
+ persisted.set('safety-previous-v1',raw);
+ persisted.set('manu-new-project-draft-v1',JSON.stringify({version:1,fields:[],savedAt:Date.now()}));
+ await api.switchWorkspace(ownerB,oldBinding);
+ assert.equal(api.getState().projects.length,0);
+ assert.equal(await api.readRecovery(),null);
+ assert.equal(api.readProjectDraft(),null);
+ await api.switchWorkspace(null,oldBinding);
+ assert.equal(api.getState().projects.length,0);
+ await api.switchWorkspace(ownerA,oldBinding);
+ assert.equal(api.getState().projects[0].id,'wyłącznie-A');
+ assert.equal(api.getState().lastSaved,oldBinding.lastSaved);
+ assert.equal(persisted.get('snapshot'),raw);
+ assert(!persisted.has('snapshot:guest-v2'));
+ assert(!persisted.has(api.workspaceKey('snapshot',ownerB)));
+});
+test('Nieprzypisany lub niespójny stary zapis pozostaje nietknięty i nie jest kopiowany',async()=>{
+ const {api,persisted}=boot();
+ api.useLocalStorage();
+ const raw=JSON.stringify({...oldData,lastSaved:'2026-11-15T22:00:00.000Z'});
+ persisted.set('snapshot',raw);
+ await api.switchWorkspace(ownerA,null);
+ assert(api.isWorkspaceEmpty());
+ await api.switchWorkspace(ownerA,oldBinding);
+ assert(api.isWorkspaceEmpty());
+ assert.equal(persisted.get('snapshot'),raw);
+});
+test('Zapis B, poprzedni zapis oraz szkic są niewidoczne w A i po wylogowaniu',async()=>{
+ const {api,persisted}=boot();
+ api.useLocalStorage();
+ await api.switchWorkspace(ownerB,oldBinding);
+ api.setState({...oldData,projects:[job('B-pierwsza')]});
+ assert(await api.save());
+ api.setState({...oldData,projects:[job('B-druga')]});
+ assert(await api.save());
+ persisted.set(api.workspaceKey('manu-new-project-draft-v1'),JSON.stringify({version:1,fields:[],savedAt:Date.now()}));
+ await api.switchWorkspace(ownerA,oldBinding);
+ assert.equal(api.getState().projects.length,0);
+ assert.equal(api.readProjectDraft(),null);
+ assert.equal(await api.readRecovery(),null);
+ await api.switchWorkspace(null,oldBinding);
+ assert.equal(api.getState().projects.length,0);
+ await api.switchWorkspace(ownerB,oldBinding);
+ assert.equal(api.getState().projects[0].id,'B-druga');
+ assert.equal((await api.readRecovery()).projects[0].id,'B-pierwsza');
+ assert(api.readProjectDraft());
+});
+test('Zapis rozpoczęty przed zmianą konta trafia tylko do pierwotnego notesu',async()=>{
+ const {api,persisted,nodes}=boot();
+ api.useLocalStorage();
+ await api.switchWorkspace(ownerA,oldBinding);
+ api.setState(oldData);
+ nodes['#modal-root']={innerHTML:'Dane A'};
+ nodes['#quote-print-root']={innerHTML:'Wycena A'};
+ const saving=api.save(),switching=api.switchWorkspace(ownerB,oldBinding);
+ assert.equal(nodes['#modal-root'].innerHTML,'');
+ assert.equal(nodes['#quote-print-root'].innerHTML,'');
+ await Promise.all([saving,switching]);
+ assert.equal(JSON.parse(persisted.get(api.workspaceKey('snapshot',ownerA))).projects[0].id,'wyłącznie-A');
+ assert(!persisted.has(api.workspaceKey('snapshot',ownerB)));
+ assert(api.isWorkspaceEmpty());
+});
+
+function withCloud({offline=false,hash='',session=null,rows=new Map()}={}){
+ const env=boot(), {api,context,persisted,document}=env;
+ api.useLocalStorage();
+ const key='manu-supabase-auth-v1', timers=[], reads=[], writes=[];
+ let authCallback,delayId,release;
+ context.navigator.onLine=!offline;
+ context.location.hash=hash;
+ context.location.pathname='/Pracownia-app/';
+ context.location.origin='https://example.test';
+ context.URLSearchParams=URLSearchParams;
+ context.window.confirm=()=>true;
+ context.window.alert=context.alert;
+ context.setTimeout=(fn,ms)=>{const timer={fn,ms};timers.push(timer);return timer;};
+ context.clearTimeout=timer=>{if(timer)timer.cancelled=true;};
+ context.setInterval=()=>{};
+ document.head={appendChild:()=>{}};
+ const sessionFor=id=>id?{user:{id,email:id===ownerA?'a@example.test':'b@example.test'}}:null;
+ const setAccount=(id,event=id?'SIGNED_IN':'SIGNED_OUT')=>{
+  if(id)persisted.set(key,JSON.stringify(sessionFor(id)));
+  else persisted.delete(key);
+  authCallback(event,sessionFor(id));
+ };
+ if(session)persisted.set(key,JSON.stringify(sessionFor(session)));
+ const cloudClient={
+  auth:{
+   onAuthStateChange(fn){authCallback=fn;queueMicrotask(()=>fn('INITIAL_SESSION',sessionFor(session)));},
+   getSession:async()=>({data:{session:sessionFor(session)}}),
+   signOut:async()=>{setAccount(null);return {};}
+  },
+  from(table){
+   assert.equal(table,'manu_snapshots');
+   let id,write;
+   return {
+    select(){return this;},
+    eq(column,value){if(column==='user_id')id=value;return this;},
+    insert(value){write=value;id=value.user_id;return this;},
+    update(value){write=value;return this;},
+    async maybeSingle(){
+     if(write){writes.push({id,...write});rows.set(id,write);return {data:{revision:write.revision}};}
+     reads.push(id);
+     const data=rows.get(id)||null;
+     if(id===delayId)await new Promise(resolve=>{release=resolve;});
+     return {data};
+    }
+   };
+  }
+ };
+ context.window.supabase={createClient:()=>cloudClient};
+ context.window.MANU_CLOUD_CONFIG={url:'https://test.supabase.co',publishableKey:'sb_publishable_fixture'};
+ vm.runInNewContext(fs.readFileSync(path.join(ROOT,'cloud.js'),'utf8'),context,{filename:'cloud.js'});
+ const cloud=context.window.MANUCloud;
+ const tick=()=>new Promise(resolve=>setImmediate(resolve));
+ const start=async()=>{
+  await cloud.init({
+   selectWorkspace:api.switchWorkspace,getState:api.getState,isWorkspaceEmpty:api.isWorkspaceEmpty,
+   waitForWrites:api.waitForWrites,isStorageBlocked:()=>api.storageState().storageBlocked,
+   canReplace:()=>true,applyCloud:api.applyCloudSnapshot,refresh:()=>{},notify:()=>{}
+  });
+  await tick();
+ };
+ const flush=async(ms=0)=>{
+  await tick();
+  const run=timers.filter(timer=>!timer.cancelled&&timer.ms===ms);
+  for(const timer of run){timer.cancelled=true;timer.fn();}
+  await tick();
+ };
+ return {...env,cloud,start,flush,setAccount,tick,reads,writes,
+  delay(id){delayId=id;},release(){assert(release);delayId=null;release();}};
+}
+
+test('Potwierdzenie rejestracji B nie wczytuje ani nie wysyła zapisu A, a A zachowuje synchronizację',async()=>{
+ const env=withCloud({session:ownerB,hash:'#access_token=test&type=signup',rows:new Map([[ownerA,{revision:4,payload:oldData}]])});
+ const {api,persisted,cloud,reads,writes}=env;
+ persisted.set('snapshot',JSON.stringify(oldData));
+ persisted.set('manu_cloud_binding_v1',JSON.stringify(oldBinding));
+ await env.start();await env.flush();
+ assert.deepEqual(reads,[ownerB]);
+ assert(api.isWorkspaceEmpty());
+ assert.equal(writes.length,0);
+ await cloud.action('cloud-upload'); // nawet ręczna wysyłka ma dostęp tylko do własnego notesu
+ assert.equal(writes[0].id,ownerB);
+ assert.equal(writes[0].payload.projects.length,0);
+ await cloud.action('cloud-signout');
+ assert(api.isWorkspaceEmpty());
+ env.setAccount(ownerA);await env.flush();
+ assert.equal(api.getState().projects[0].id,'wyłącznie-A');
+ api.setState({...oldData,projects:[job('edycja-na-A')]});
+ assert(await api.save());
+ await env.flush(1800);
+ assert.equal(writes.at(-1).id,ownerA);
+ assert.equal(writes.at(-1).payload.projects[0].id,'edycja-na-A');
+});
+
+test('Odpowiedź chmury A, która przychodzi po zmianie konta, nie zastępuje notesu B',async()=>{
+ const other={...oldData,projects:[job('wyłącznie-B')]};
+ const {api,persisted,cloud,...env}=withCloud({session:ownerA,rows:new Map([
+  [ownerA,{revision:5,payload:oldData}],[ownerB,{revision:2,payload:other}]
+ ])});
+ persisted.set('snapshot',JSON.stringify(oldData));
+ persisted.set('manu_cloud_binding_v1',JSON.stringify(oldBinding));
+ env.delay(ownerA);
+ await env.start();await env.flush();
+ assert(cloud.isBusy());
+ env.setAccount(ownerB);
+ await env.tick();
+ assert(api.isWorkspaceEmpty());
+ env.release();
+ await env.flush();await env.flush();
+ assert.equal(api.getState().projects[0].id,'wyłącznie-B');
+ assert.equal(env.writes.length,0);
+ assert(env.reads.includes(ownerB));
+});
+
+test('Rozpoczęta wysyłka A nie zapisuje danych pod B po zmianie sesji',async()=>{
+ const {api,persisted,cloud,...env}=withCloud({session:ownerA,rows:new Map([[ownerA,{revision:4,payload:oldData}]])});
+ persisted.set('snapshot',JSON.stringify(oldData));
+ persisted.set('manu_cloud_binding_v1',JSON.stringify(oldBinding));
+ await env.start();await env.flush();
+ env.delay(ownerA);
+ const pending=cloud.action('cloud-upload');
+ await env.tick();
+ assert(cloud.isBusy());
+ env.setAccount(ownerB);
+ await env.tick();env.release();
+ await pending;await env.flush();
+ assert.equal(env.writes.length,0);
+ assert(api.isWorkspaceEmpty());
+});
+
+test('Start offline nie wyświetla poprzedniego notesu podczas otwierania linku rejestracyjnego',async()=>{
+ for(const hash of ['', '#access_token=test&type=signup']){
+  const {api,persisted,start}=withCloud({offline:true,hash,session:ownerA});
+  persisted.set('manu-local-session-v2',JSON.stringify(ownerA));
+  persisted.set(api.workspaceKey('snapshot',ownerA),JSON.stringify(oldData));
+  await start();
+  assert.equal(api.getState().projects.length,hash?0:1);
+ }
 });

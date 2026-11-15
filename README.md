@@ -1,6 +1,13 @@
 # MANU — Organizer twórcy
 
-**Wersja 3.29.3 (beta testowa)** · Polska aplikacja instalowana jako PWA, przygotowana dla artystów, organizatorów warsztatów i małych pracowni rzemieślniczych.
+**Wersja 3.29.4 (beta testowa)** · Polska aplikacja instalowana jako PWA, przygotowana dla artystów, organizatorów warsztatów i małych pracowni rzemieślniczych.
+
+## MANU 3.29.4 — Etap 19: osobne notesy na jednym urządzeniu
+
+- Dane, lokalny punkt przywracania, szkic projektu i powiązanie synchronizacji mają osobne klucze dla każdego konta. Tryb bez logowania używa własnego notesu. Zmiana sesji zamyka poprzedni notes i jego podglądy przed pokazaniem nowego.
+- Stary wspólny zapis pozostaje na urządzeniu bez modyfikacji. Tylko pierwotne powiązanie synchronizacji z dokładnie tym samym znacznikiem zapisu pozwala skopiować go do właściwego notesu. Jeśli zapis nie jest jednoznacznie powiązany, MANU go nie przypisuje. Pusty notes może pobrać wyłącznie dane aktualnego konta z chmury.
+- Rozpoczęte zapisy zachowują pierwotny klucz konta. Odpowiedzi chmury są ignorowane, jeśli w trakcie zmieniła się sesja. Wersja schematu danych i polityki Supabase nie uległy zmianie.
+- Testy pokrywają zmianę konta w jednej przeglądarce, odrzucenie opóźnionej odpowiedzi poprzedniej sesji oraz start bez sieci po otwarciu linku rejestracyjnego. Nadal wymagane jest potwierdzenie na rzeczywistym telefonie. Polityki dostępu działającego Supabase nie zostały zweryfikowane tym wydaniem.
 
 ## MANU 3.29.3 — Etap 18.7: poprawki po pierwszych testach zewnętrznych
 
@@ -13,7 +20,7 @@
 
 **Do potwierdzenia na rzeczywistych urządzeniach:** Safari iOS (brak nakładania pól), Android tablet (kolejne brzegi, poziom/pion, poprawna wersja 3.29.3), Android telefon (dotychczasowe przewracanie, działanie Ustawień i wyceny). Testy automatyczne nie zastępują testów sprzętowych.
 
-**Otwarta wersja do dalszych testów:** 3.29.3.
+**Wydanie tego etapu:** 3.29.3.
 
 ## MANU — etap 18.6: pierwsze testy na innych urządzeniach
 
@@ -147,7 +154,7 @@ Przygotowano [plan zaproszeń, scenariusze Android/iOS oraz formularz wyników](
 - **Walidacja przywracanych danych:** zarówno pliki JSON, jak i pobierane migawki chmury przechodzą weryfikację wersji i struktury. Dodano limity list zagnieżdżonych (etapy 40, sesje 2500, historia 200, materiały 150, wpłaty 3000, uczestnicy 5000, koszty 5000); nieprawidłowy plik zostaje odrzucony przed zastąpieniem lokalnej bazy. Nie obcinamy po cichu zbyt dużych list podczas przywracania.
 - **Kontrolowane przywracanie:** operacja odmawia zastępowania bazy, gdy trwa synchronizacja z chmurą. W trakcie przywracania blokowane są równoległe nieautoryzowane zapisy i zastępowanie danych przez chmurę. Przy błędzie zapisu nie jest zmieniany stan obecnej bazy.
 - **Ochrona przed niezamierzonym nadpisaniem chmury:** po udanym przywróceniu kopii JSON poprzednie powiązanie rewizji chmury jest unieważniane, a automatyczny upload wyłączany. Osoba korzystająca z aplikacji musi ręcznie wybrać i potwierdzić kierunek `Wyślij` albo `Pobierz`, po zachowaniu obu kopii.
-- **Ostrzeżenie przy wylogowaniu:** lokalna baza nie jest przypisana do konta. Po wylogowaniu z Supabase pozostaje widoczna na danym urządzeniu. MANU pokazuje teraz jednoznaczny komunikat i ostrzega przed udostępnianiem telefonu osobom trzecim.
+- **Ostrzeżenie przy wylogowaniu (historyczne, przed 3.29.4):** lokalna baza nie jest przypisana do konta. Po wylogowaniu z Supabase pozostaje widoczna na danym urządzeniu. MANU pokazuje teraz jednoznaczny komunikat i ostrzega przed udostępnianiem telefonu osobom trzecim.
 - **Skrypt RLS Supabase:** konfiguracja `supabase/manu_snapshots.sql` umożliwia ponowne wykonanie polityk (drop if exists / create policy) i zawiera zapytania kontrolne. Uruchomienie skryptów na rzeczywistym serwerze i testy kont **nie zostały przeprowadzone automatycznie**.
 
 ### Testy kontrolne

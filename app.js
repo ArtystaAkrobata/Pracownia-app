@@ -1,6 +1,6 @@
 (()=>{
 'use strict';
-const APP_VERSION='3.29.3';
+const APP_VERSION='3.29.4';
 
 /* MANU 14.1 · personalizacja prostych ustawień interfejsu (tylko na urządzeniu) */
 const UI_PREFS_KEY='manu-ui-preferences-v1';
@@ -124,6 +124,9 @@ function personalizationMarkup(){
 const DB_NAME='pracownia_db_v1';
 const DATA_KEY='snapshot';
 const RECOVERY_KEY='safety-previous-v1';
+let workspaceOwner=null,workspaceGeneration=0,workspaceSwitching=false;
+const validWorkspaceOwner=id=>typeof id==='string'&&/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(id);
+const workspaceKey=(key,owner=workspaceOwner)=>key+(owner?':account:'+owner:':guest-v2');
 const $=s=>document.querySelector(s);
 const htmlEscape=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const now=()=>new Date().toISOString();
@@ -179,14 +182,14 @@ const detailSectionStates=new Map();
 let financeMonth=[new Date().getFullYear(),String(new Date().getMonth()+1).padStart(2,'0')].join('-');
 let db=null, dbAvailable=true;
 function openDb(){return new Promise((resolve,reject)=>{if(!('indexedDB' in window)){reject(new Error('IndexedDB niedostępna'));return;}const request=indexedDB.open(DB_NAME,1);request.onupgradeneeded=()=>{request.result.createObjectStore('kv')};request.onsuccess=()=>resolve(request.result);request.onerror=()=>reject(request.error)})}
-function idbGet(key=DATA_KEY){return new Promise((resolve,reject)=>{let req=db.transaction('kv','readonly').objectStore('kv').get(key);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)})}
-function idbSet(snapshot,keepPrevious=true){
+function idbGet(key){return new Promise((resolve,reject)=>{let req=db.transaction('kv','readonly').objectStore('kv').get(key);req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error)})}
+function idbSet(snapshot,keepPrevious,dataKey,recoveryKey){
  return new Promise((resolve,reject)=>{
   const tx=db.transaction('kv','readwrite'),store=tx.objectStore('kv');
   if(keepPrevious){
-   const old=store.get(DATA_KEY);
-   old.onsuccess=()=>{if(old.result!=null)store.put(old.result,RECOVERY_KEY);store.put(snapshot,DATA_KEY)};
-  }else store.put(snapshot,DATA_KEY);
+   const old=store.get(dataKey);
+   old.onsuccess=()=>{if(old.result!=null)store.put(old.result,recoveryKey);store.put(snapshot,dataKey)};
+  }else store.put(snapshot,dataKey);
   tx.oncomplete=()=>resolve();
   tx.onerror=()=>reject(tx.error||new Error('Nie udało się zapisać bazy'));
   tx.onabort=()=>reject(tx.error||new Error('Zapis został przerwany'));
@@ -201,42 +204,110 @@ function saveMessage(){
  return state.lastSaved&&Number.isFinite(Date.parse(state.lastSaved))?'Zapis lokalny · '+new Intl.DateTimeFormat('pl-PL',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}).format(new Date(state.lastSaved)):'Dane tylko na tym urządzeniu';
 }
 function updateSaveIndicator(){const el=$('#manu-save-status');if(el){el.textContent=saveMessage();el.classList?.toggle('is-error',storageBlocked||saveStatus==='error')}}
-async function load(){
+async function openLocalStorage(){
  try{db=await openDb()}catch(e){dbAvailable=false;console.warn('IndexedDB niedostępna — localStorage',e)}
- try{
-  let raw=dbAvailable?await idbGet():null;
-  if(raw==null){const legacy=localStorage.getItem(DATA_KEY);if(legacy)raw=JSON.parse(legacy)}
-  if(raw!=null){state=normalize(raw);hasStoredSnapshot=true;}
-  saveStatus='saved';
- }catch(e){
-  storageBlocked=true;saveStatus='error';lastSaveError=String(e?.message||e);
-  console.error('MANU: wstrzymano zapis, aby nie nadpisać danych',e);
- }
 }
-function writeLocalSnapshot(snapshot,keepPrevious){
- const old=localStorage.getItem(DATA_KEY);
- if(keepPrevious && old!=null)localStorage.setItem(RECOVERY_KEY,old);
- localStorage.setItem(DATA_KEY,JSON.stringify(snapshot));
+async function readLocal(key){
+ const raw=dbAvailable?await idbGet(key):null;
+ if(raw!=null)return raw;
+ const saved=localStorage.getItem(key);
+ return saved==null?null:JSON.parse(saved);
+}
+// The old shared snapshot was associated only through the prior sync binding.
+// Seed an empty account slot once, without deleting or overwriting any old data.
+function seedWorkspace(dataKey,snapshot){
+ if(!dbAvailable){
+  const existing=localStorage.getItem(dataKey);
+  if(existing!=null)return Promise.resolve(JSON.parse(existing));
+  localStorage.setItem(dataKey,JSON.stringify(snapshot));
+  return Promise.resolve(snapshot);
+ }
+ return new Promise((resolve,reject)=>{
+  const tx=db.transaction('kv','readwrite'),store=tx.objectStore('kv');
+  const get=store.get(dataKey);
+  let chosen=snapshot;
+  get.onsuccess=()=>{
+   if(get.result!=null)chosen=get.result;
+   else store.put(snapshot,dataKey);
+  };
+  tx.oncomplete=()=>resolve(chosen);
+  tx.onabort=tx.onerror=()=>reject(tx.error||Error('Nie zapisano lokalnego notesu konta.'));
+ });
+}
+async function switchWorkspace(owner,legacyBinding){
+ if(owner!==null&&!validWorkspaceOwner(owner))throw Error('Nie rozpoznano identyfikatora konta.');
+ writeProjectDraft();
+ const generation=++workspaceGeneration;
+ workspaceSwitching=true;
+ workspaceOwner=owner;
+ if(projectDraftTimer!==null){clearTimeout(projectDraftTimer);projectDraftTimer=null}
+ demoSession=null;isDemo=false;
+ homeReturnContext=null;projectReturnContext=null;projectToolsExpanded=false;detailReturnScroll=null;
+ search='';clientSearch='';filter='all';taskFilter='open';
+ for(const key of Object.keys(listVisible))listVisible[key]=LIST_BATCH_SIZE;
+ compareLeftId='';compareRightId='';detailSectionStates.clear();
+ quoteModalReturn=null;modalReturnStack.length=0;pendingBackup=null;securityAuditReport=null;
+ manuPageHistory.length=0;manuPendingHistoryTrim=null;manuPendingProjectRefreshId='';
+ manuNestedModalHistoryDepth=0;manuProjectSectionHistoryActive=false;manuProjectModalHistoryActive=false;
+ manuQuoteFormHistoryActive=false;manuGalleryPreviewHistoryActive=false;
+ window.MANUGallery?.closePreview?.();window.MANUTemplates?.resetSearch?.();
+ for(const id of ['#modal-root','#quote-print-root','#toast-root']){
+  const el=$(id);if(el)el.innerHTML='';
+ }
+ const root=$('#app');
+ if(root)root.innerHTML='<div class="splash" role="status">Otwieramy notes…</div>';
+ const dataKey=workspaceKey(DATA_KEY,owner);
+ let next=blank(),exists=false,failure='';
+ try{
+  await writeQueue;
+  if(generation!==workspaceGeneration)return false;
+  let raw=await readLocal(dataKey);
+  if(raw==null&&owner&&legacyBinding?.userId===owner){
+   const legacy=await readLocal(DATA_KEY);
+   if(generation!==workspaceGeneration)return false;
+   // A changed legacy snapshot could have been edited under another account. Preserve it untouched.
+   if(legacy&&validTime(legacy.lastSaved)&&legacy.lastSaved===legacyBinding.lastSaved)
+    raw=await seedWorkspace(dataKey,normalize(legacy));
+  }
+  if(raw!=null){next=normalize(raw);exists=true;}
+ }catch(e){failure=String(e?.message||e);console.error('MANU: nie odczytano właściwego notesu',e);}
+ if(generation!==workspaceGeneration)return false;
+ state=next;hasStoredSnapshot=exists;storageBlocked=!!failure;lastSaveError=failure;
+ saveStatus=failure?'error':'saved';
+ view=uiPreferences.startView;
+ calendarSelected=localDay();calendarMonth=calendarSelected.slice(0,7);lastVisibleDay=calendarSelected;
+ workspaceSwitching=false;
+ render();window.scrollTo(0,0);
+ if(failure)toast('Nie udało się otworzyć zapisu tego notesu. Dane nie zostały usunięte.');
+ return true;
+}
+function writeLocalSnapshot(snapshot,keepPrevious,dataKey,recoveryKey){
+ const old=localStorage.getItem(dataKey);
+ if(keepPrevious&&old!=null)localStorage.setItem(recoveryKey,old);
+ localStorage.setItem(dataKey,JSON.stringify(snapshot));
 }
 function save(candidate=state,force=false){
+ if(workspaceSwitching)return Promise.resolve(false);
  // Tryb demonstracyjny pracuje tylko w RAM: żadnych zapisów ani synchronizacji.
  if(demoSession)return Promise.resolve(true);
  // Podczas przywracania wolno wykonać tylko kontrolowany zapis odzyskiwanej kopii.
  if(backupApplying&&!force)return Promise.resolve(false);
  if(storageBlocked&&!force){saveStatus='error';updateSaveIndicator();toast('Zapis wstrzymany. Otwórz Ustawienia i sprawdź dane.');return Promise.resolve(false)}
+ const generation=workspaceGeneration,dataKey=workspaceKey(DATA_KEY),recoveryKey=workspaceKey(RECOVERY_KEY);
  const snapshot=structuredClone(candidate);
  snapshot.lastSaved=now();
  const keepPrevious=!storageBlocked;
  pendingWrites++;saveStatus='saving';updateSaveIndicator();
  const operation=writeQueue.then(async()=>{
   if(storageBlocked&&!force)throw Error('Zapis wstrzymany z powodu wcześniejszego błędu');
-  if(dbAvailable)await idbSet(snapshot,keepPrevious);
-  else writeLocalSnapshot(snapshot,keepPrevious);
+  if(dbAvailable)await idbSet(snapshot,keepPrevious,dataKey,recoveryKey);
+  else writeLocalSnapshot(snapshot,keepPrevious,dataKey,recoveryKey);
  }).then(()=>{
   // Potwierdzamy zapis dopiero po zakończeniu transakcji bazy.
-  hasStoredSnapshot=true;
+  if(generation===workspaceGeneration)hasStoredSnapshot=true;
   // Czas zapisu w obiekcie i na dysku musi być identyczny także po przywróceniu.
   candidate.lastSaved=snapshot.lastSaved;
+  if(generation!==workspaceGeneration)return true;
   if(candidate===state){
    try{window.MANUCloud?.localSaved?.(snapshot);}
    catch(e){console.warn('MANU: lokalny zapis poprawny, ale nie udało się powiadomić chmury',e);}
@@ -245,6 +316,7 @@ function save(candidate=state,force=false){
   lastSaveError='';
   return true;
  }).catch(e=>{
+  if(generation!==workspaceGeneration){console.error('MANU: zapis w poprzednim notesie nie powiódł się',e);return false;}
   saveStatus='error';storageBlocked=true;lastSaveError=String(e?.message||e);
   console.error('MANU: nie zapisano zmian',e);
   toast('BŁĄD zapisu! Nie zamykaj aplikacji; pobierz kopię danych.');
@@ -260,7 +332,7 @@ function save(candidate=state,force=false){
 async function readRecovery(){
  try{
   await writeQueue;
-  const old=dbAvailable?await idbGet(RECOVERY_KEY):localStorage.getItem(RECOVERY_KEY);
+  const old=await readLocal(workspaceKey(RECOVERY_KEY));
   if(old==null)return null;
   return typeof old==='string'?JSON.parse(old):old;
  }catch(e){console.error('Nie można odczytać poprzedniej wersji',e);throw Error('Nie udało się odczytać lokalnego punktu przywracania')}
@@ -488,7 +560,7 @@ function bar(part,total){let percentage=total>0?Math.min(100,Math.max(0,(part/to
 function empty(title,desc,button=''){return `<div class="empty">${icon('spark')}<h3>${title}</h3><p>${desc}</p>${button}</div>`;}
 function navBtn(tab,ic,label){return `<button class="nav-link ${tab===view?'active':''}" data-action="nav" data-view="${tab}">${icon(ic)}${label}</button>`;}
 function mobileBtn(tab,ic,label){return `<button type="button" class="mobile-tab ${tab===view||tab==='projects'&&(view==='quotes'||view==='clients'||view==='gallery'||view==='templates')?'active':''}" data-action="nav" data-view="${tab}" aria-label="${tab==='add'?'Dodaj projekt':label}" ${tab==='add'?'title="Dodaj projekt"':''}>${icon(ic)}<span>${label}</span></button>`;}
-/* 3.29.3 — Na szerokim układzie z menu bocznym kolejne kartki zmieniają brzeg.
+/* 3.29.4 — Na szerokim układzie z menu bocznym kolejne kartki zmieniają brzeg.
    Na telefonie pozostaje sprawdzony dotychczasowy przydział krawędzi. */
 function notebookEdge(page,wideLayout=false){
  const normalRight=['finance','calendar','quotes','clients','gallery','templates'];
@@ -516,7 +588,7 @@ function openNotebook(content,page,turn=''){
   </div>
  </section>`;
 }
-function render(){if(homeReturnContext&&homeReturnContext.page!==view&&!(homeReturnContext.page==='projects'&&projectReturnContext?.page===view))homeReturnContext=null;const m=(view==='home'||view==='finance')?metrics():null;const turn=notebookTurn;notebookTurn='';const inside=['projects','clients','quotes','gallery','templates','finance','tasks','calendar'].includes(view);const pageContent=view==='home'?homePage(m):view==='projects'?projectsPage():view==='clients'?clientsPage():view==='gallery'?galleryPage():view==='templates'?templatesPage():view==='quotes'?quotesPage():view==='finance'?financePage(m):view==='tasks'?tasksPage():view==='calendar'?calendarPage():demoSession?demoSettingsPage():settingsPage();$('#app').innerHTML=`<div class="app-shell"><aside class="sidebar"><div class="brand"><div class="brandmark"><img class="brand-symbol" src="manu48-mark.svg" alt="" width="40" height="40"></div><div><h2>MANU</h2><p>Organizer twórcy</p></div></div><nav class="nav-list" aria-label="Nawigacja">${navBtn('home','home','Pulpit')}${navBtn('projects','folder','Projekty i warsztaty')}${navBtn('clients','users','Klienci')}${navBtn('gallery','folder','Galeria')}${navBtn('templates','copy','Szablony')}${navBtn('quotes','brief','Wyceny')}${navBtn('finance','wallet','Finanse')}${navBtn('tasks','checks','Zadania')}${navBtn('calendar','calendar','Kalendarz')}${navBtn('settings','settings','Ustawienia')}</nav><div class="sidebar-end">${icon('shield')}<strong>Twoja przestrzeń</strong><p>Wersja testowa · Dane przechowywane na tym urządzeniu. Regularnie eksportuj kopię.</p></div></aside><main class="main-area ${view==='home'?'manu-cover-home':inside?'manu-open-workspace':''}">${view==='home'?'<div class="cover-stitch" aria-hidden="true"></div><button type="button" class="cover-strap" data-action="new-project" aria-label="Otwórz notes i dodaj nowe zlecenie" title="Otwórz notes"><span class="cover-strap-button">M</span></button>':''}<header class="topbar"><div class="eyebrow">MANU · ORGANIZER TWÓRCY</div><div class="mobile-brand"><img src="manu48-mark.svg" alt="" width="34" height="34"><div><strong>MANU</strong><small>ORGANIZER TWÓRCY</small></div></div><div class="topbar-right"><span id="manu-offline-indicator" class="manu-offline-indicator" ${navigator.onLine===false?'':'hidden'}>Offline</span><div class="date-chip">${new Intl.DateTimeFormat('pl-PL',{day:'numeric',month:'short'}).format(new Date())}</div><button class="avatar" data-action="nav" data-view="settings" aria-label="Ustawienia" title="Ustawienia">${icon('settings')}</button></div></header>${demoBanner()}${inside?openNotebook(pageContent,view,turn):pageContent}</main><nav class="mobile-nav" aria-label="Nawigacja mobilna">${mobileBtn('home','home','Start')}${mobileBtn('projects','folder','Projekty')}${mobileBtn('add','plus','Dodaj')}${mobileBtn('finance','wallet','Finanse')}${mobileBtn('tasks','checks','Zadania')}${mobileBtn('calendar','calendar','Terminy')}</nav></div>`;void window.MANUGallery?.hydrate?.($('#app'));}
+function render(){if(workspaceSwitching)return;if(homeReturnContext&&homeReturnContext.page!==view&&!(homeReturnContext.page==='projects'&&projectReturnContext?.page===view))homeReturnContext=null;const m=(view==='home'||view==='finance')?metrics():null;const turn=notebookTurn;notebookTurn='';const inside=['projects','clients','quotes','gallery','templates','finance','tasks','calendar'].includes(view);const pageContent=view==='home'?homePage(m):view==='projects'?projectsPage():view==='clients'?clientsPage():view==='gallery'?galleryPage():view==='templates'?templatesPage():view==='quotes'?quotesPage():view==='finance'?financePage(m):view==='tasks'?tasksPage():view==='calendar'?calendarPage():demoSession?demoSettingsPage():settingsPage();$('#app').innerHTML=`<div class="app-shell"><aside class="sidebar"><div class="brand"><div class="brandmark"><img class="brand-symbol" src="manu48-mark.svg" alt="" width="40" height="40"></div><div><h2>MANU</h2><p>Organizer twórcy</p></div></div><nav class="nav-list" aria-label="Nawigacja">${navBtn('home','home','Pulpit')}${navBtn('projects','folder','Projekty i warsztaty')}${navBtn('clients','users','Klienci')}${navBtn('gallery','folder','Galeria')}${navBtn('templates','copy','Szablony')}${navBtn('quotes','brief','Wyceny')}${navBtn('finance','wallet','Finanse')}${navBtn('tasks','checks','Zadania')}${navBtn('calendar','calendar','Kalendarz')}${navBtn('settings','settings','Ustawienia')}</nav><div class="sidebar-end">${icon('shield')}<strong>Twoja przestrzeń</strong><p>Wersja testowa · Zapis lokalny osobny dla każdego konta. Regularnie eksportuj kopię.</p></div></aside><main class="main-area ${view==='home'?'manu-cover-home':inside?'manu-open-workspace':''}">${view==='home'?'<div class="cover-stitch" aria-hidden="true"></div><button type="button" class="cover-strap" data-action="new-project" aria-label="Otwórz notes i dodaj nowe zlecenie" title="Otwórz notes"><span class="cover-strap-button">M</span></button>':''}<header class="topbar"><div class="eyebrow">MANU · ORGANIZER TWÓRCY</div><div class="mobile-brand"><img src="manu48-mark.svg" alt="" width="34" height="34"><div><strong>MANU</strong><small>ORGANIZER TWÓRCY</small></div></div><div class="topbar-right"><span id="manu-offline-indicator" class="manu-offline-indicator" ${navigator.onLine===false?'':'hidden'}>Offline</span><div class="date-chip">${new Intl.DateTimeFormat('pl-PL',{day:'numeric',month:'short'}).format(new Date())}</div><button class="avatar" data-action="nav" data-view="settings" aria-label="Ustawienia" title="Ustawienia">${icon('settings')}</button></div></header>${demoBanner()}${inside?openNotebook(pageContent,view,turn):pageContent}</main><nav class="mobile-nav" aria-label="Nawigacja mobilna">${mobileBtn('home','home','Start')}${mobileBtn('projects','folder','Projekty')}${mobileBtn('add','plus','Dodaj')}${mobileBtn('finance','wallet','Finanse')}${mobileBtn('tasks','checks','Zadania')}${mobileBtn('calendar','calendar','Terminy')}</nav></div>`;void window.MANUGallery?.hydrate?.($('#app'));}
 function pageHeading(title,desc,btn=''){return `<div class="page-heading"><div><h1 class="page-title">${title}</h1><p class="page-lede">${desc}</p></div>${btn}</div>`}
 function returnToHomeButton(page){return homeReturnContext?.page===page?'<div class="calendar-return-toolbar"><button type="button" class="calendar-return-button" data-action="return-home" aria-label="Wróć do poprzedniego miejsca na ekranie Start" title="Wróć do Startu"><span aria-hidden="true">×</span> Wróć</button></div>':'';}
 function returnToProjectsButton(){return '<div class="calendar-return-toolbar"><button type="button" class="calendar-return-button" data-action="return-projects" aria-label="Wróć do projektów" title="Wróć do projektów"><span aria-hidden="true">×</span> Wróć</button></div>';}
@@ -1565,8 +1637,8 @@ async function checkOfflineReadiness(){
  }
  const essential=[
   './','./index.html','./styles.css?v='+APP_VERSION,'./app.js?v='+APP_VERSION,
-  './cloud-config.js?v=3.13.0','./cloud.js?v=3.29.3',
-  './gallery.js?v=3.29.3','./templates.js?v=3.29.3'
+  './cloud-config.js?v=3.13.0','./cloud.js?v=3.29.4',
+  './gallery.js?v=3.29.4','./templates.js?v=3.29.4'
  ];
  try{
   const registration=pwaRegistration||await navigator.serviceWorker.getRegistration();
@@ -1692,6 +1764,7 @@ function securityAuditMarkup(){
 async function runSecurityAudit(){
  if(securityAuditBusy)return;
  securityAuditBusy=true;
+ const generation=workspaceGeneration;
  const panel=$('#manu-security-audit'),button=$('#manu-security-check');
  if(button)button.disabled=true;
  if(panel)panel.innerHTML='<p class="muted small" role="status">Sprawdzam lokalne dane bez ich zmieniania…</p>';
@@ -1699,16 +1772,18 @@ async function runSecurityAudit(){
  try{
   // Czekamy na już rozpoczęte operacje zapisu, niczego nowego nie zapisujemy.
   await writeQueue;
+  if(generation!==workspaceGeneration)return;
   let current=null,previous=null,currentError=false,previousError=false;
   try{
-   current=dbAvailable?await idbGet(DATA_KEY):null;
-   if(current==null)current=localStorage.getItem(DATA_KEY);
+   current=await readLocal(workspaceKey(DATA_KEY));
   }catch(e){currentError=true;console.warn('MANU: odczyt bieżącej kopii',e);}
   try{
-   previous=dbAvailable?await idbGet(RECOVERY_KEY):localStorage.getItem(RECOVERY_KEY);
+   if(generation!==workspaceGeneration)return;
+   previous=await readLocal(workspaceKey(RECOVERY_KEY));
   }catch(e){previousError=true;console.warn('MANU: odczyt poprzedniej kopii',e);}
   const currentCheck=currentError?{status:'invalid'}:securityAuditSnapshot(current);
   const previousCheck=previousError?{status:'invalid'}:securityAuditSnapshot(previous);
+  if(generation!==workspaceGeneration)return;
   const expected=backupSummary(state);
   const matching=currentCheck.status==='ok'
    &&JSON.stringify(currentCheck.summary)===JSON.stringify(expected)
@@ -1740,6 +1815,7 @@ async function runSecurityAudit(){
     :persistent===false?'Przeglądarka nie przyznała ochrony. Możesz użyć przycisku „Zwiększ trwałość lokalnej pamięci” poniżej.'
     :'Przeglądarka nie udostępnia wiarygodnego odczytu tego uprawnienia. Kopia JSON pozostaje konieczna.'
   });
+  if(generation!==workspaceGeneration)return;
   const errors=rows.some(row=>row.status==='error');
   securityAuditReport={
    title:errors?'Wykryto problem wymagający uwagi':rows.every(row=>row.status==='ok')
@@ -1748,6 +1824,7 @@ async function runSecurityAudit(){
    rows
   };
  }catch(e){
+  if(generation!==workspaceGeneration)return;
   console.error('MANU: kontrola bezpieczeństwa',e);
   securityAuditReport={title:'Kontrola nie powiodła się',
    checkedAt:new Intl.DateTimeFormat('pl-PL',{dateStyle:'short',timeStyle:'short'}).format(new Date()),
@@ -1761,7 +1838,7 @@ async function runSecurityAudit(){
 
 function settingsPage(){return `${pageHeading('Ustawienia i dane','To tutaj dbamy o bezpieczeństwo Twoich informacji.')}<div class="stack">${settingsTile('account','Konto i synchronizacja','users',window.MANUCloud?.markup?.()||'')}${personalizationMarkup()}<details class="smart-settings" ${smartSettingsExpanded?'open':''}><summary>${icon('calendar')} Inteligentne przypomnienia</summary><div class="smart-settings-content"><p>MANU wykrywa ważne terminy i pokazuje je na ekranie Start. Nie tworzy nowych, zduplikowanych wpisów.</p><label class="smart-settings-check"><input id="smart-alert-enabled" type="checkbox" ${state.smartAlerts?.enabled!==false?'checked':''}><span>Włącz inteligentne przypomnienia</span></label><label class="smart-settings-lead">Przypominaj o zleceniach i płatnościach<select id="smart-alert-lead" ${state.smartAlerts?.enabled===false?'disabled':''}><option value="1" ${state.smartAlerts?.leadDays===1?'selected':''}>1 dzień wcześniej</option><option value="3" ${state.smartAlerts?.leadDays!==1&&state.smartAlerts?.leadDays!==7?'selected':''}>3 dni wcześniej</option><option value="7" ${state.smartAlerts?.leadDays===7?'selected':''}>7 dni wcześniej</option></select></label><p class="muted tiny">Warsztaty: 7 dni wcześniej. Zadania: dzień wcześniej. Własne przypomnienia: w dniu terminu. „Jutro” odkłada pojedynczą wskazówkę. To funkcja wewnątrz MANU — aplikacja nie wysyła powiadomień, gdy jest całkowicie zamknięta.</p></div></details>${settingsTileStart('security','Zabezpieczenia i kopie danych','shield')}<div class="surface settings-group">
  <p id="manu-save-status" class="save-state-line ${storageBlocked?'is-error':''}" role="status" aria-live="polite">${htmlEscape(saveMessage())}</p>
- <p class="small">MANU zapisuje dane na tym urządzeniu po każdej zmianie. Zostawia też jeden poprzedni lokalny stan, który możesz przywrócić. Nie chroni to przed utratą telefonu ani usunięciem danych przeglądarki.</p>
+ <p class="small">MANU zapisuje dane bieżącego notesu na tym urządzeniu po każdej zmianie. Zostawia też jeden poprzedni lokalny stan, który możesz przywrócić. Nie chroni to przed utratą telefonu ani usunięciem danych przeglądarki.</p>
  <div class="manu-security-audit"><div class="manu-security-heading"><strong>Kontrola bezpieczeństwa danych</strong><button type="button" id="manu-security-check" class="btn secondary sm" data-action="security-audit">${icon('shield')} Sprawdź</button></div><div id="manu-security-audit" role="status" aria-live="polite">${securityAuditMarkup()}</div></div>
  <div class="settings-actions"><button class="btn" data-action="export">${icon('download')} Pobierz kopię JSON</button>
  <button class="btn secondary" data-action="backup-check">${icon('shield')} Sprawdź plik kopii</button>
@@ -1898,9 +1975,9 @@ const PROJECT_DRAFT_KEY='manu-new-project-draft-v1';
 const PROJECT_DRAFT_MAX_AGE=14*24*60*60*1000;
 let projectDraftTimer=null;
 function readProjectDraft(){
- if(demoSession)return null;
+ if(demoSession||workspaceSwitching)return null;
  try{
-  const raw=localStorage.getItem(PROJECT_DRAFT_KEY);
+  const raw=localStorage.getItem(workspaceKey(PROJECT_DRAFT_KEY));
   if(!raw)return null;
   const item=JSON.parse(raw);
   if(item?.version!==1||!Array.isArray(item.fields)||item.fields.length>120||
@@ -1910,12 +1987,12 @@ function readProjectDraft(){
  }catch(e){return null}
 }
 function clearProjectDraft(){
- if(demoSession)return;
+ if(demoSession||workspaceSwitching)return;
  if(projectDraftTimer!==null){clearTimeout(projectDraftTimer);projectDraftTimer=null}
- try{localStorage.removeItem(PROJECT_DRAFT_KEY)}catch(e){console.warn('MANU: nie udało się usunąć szkicu',e)}
+ try{localStorage.removeItem(workspaceKey(PROJECT_DRAFT_KEY))}catch(e){console.warn('MANU: nie udało się usunąć szkicu',e)}
 }
 function writeProjectDraft(){
- if(demoSession)return;
+ if(demoSession||workspaceSwitching)return;
  if(projectDraftTimer!==null){clearTimeout(projectDraftTimer);projectDraftTimer=null}
  const form=$('#project-form');
  if(!form||form.dataset.draftEligible!=='yes')return;
@@ -1926,11 +2003,11 @@ function writeProjectDraft(){
   checked:!!input.checked
  }));
  const opened=[...form.querySelectorAll('details')].map(item=>!!item.open);
- try{localStorage.setItem(PROJECT_DRAFT_KEY,JSON.stringify({version:1,savedAt:Date.now(),fields,opened}))}
+ try{localStorage.setItem(workspaceKey(PROJECT_DRAFT_KEY),JSON.stringify({version:1,savedAt:Date.now(),fields,opened}))}
  catch(e){console.warn('MANU: brak miejsca na szkic formularza',e)}
 }
 function scheduleProjectDraft(){
- if(demoSession)return;
+ if(demoSession||workspaceSwitching)return;
  if(!$('#project-form[data-draft-eligible="yes"]'))return;
  if(projectDraftTimer!==null)clearTimeout(projectDraftTimer);
  projectDraftTimer=setTimeout(writeProjectDraft,500);
@@ -2460,10 +2537,12 @@ function demoSnapshot(){
  return normalize(draft);
 }
 async function beginDemo(){
- if(demoSession)return;
+ if(demoSession||workspaceSwitching)return;
+ const generation=workspaceGeneration;
  if(storageBlocked){alert('Zapis lokalny jest wstrzymany. Najpierw zabezpiecz swoje dane w Ustawieniach.');return;}
  if($('.modal')||quoteSubmissionPending){toast('Zamknij bieżący formularz przed rozpoczęciem demo.');return;}
  await writeQueue;
+ if(generation!==workspaceGeneration)return;
  if(storageBlocked||$('.modal')||window.MANUCloud?.isBusy?.()){toast('Zakończ zapisy lub kontrolę chmury przed uruchomieniem demo.');return;}
  window.MANUCloud?.pauseForDemo?.();
  demoSession={realState:state,realView:view,realScrollX:window.scrollX,realScrollY:window.scrollY,
@@ -2662,25 +2741,29 @@ function showBackupPreview(){
  modal(title,'<form id="backup-preview-form">'+summary+warning+'<div class="modal-actions"><button type="button" class="btn ghost" data-action="close">Anuluj</button>'+action+'</div></form>');
 }
 function importData(mode='restore'){
+ const generation=workspaceGeneration;
  const input=document.createElement('input');input.type='file';input.accept='.json,application/json';
  input.onchange=async()=>{
   const file=input.files?.[0];if(!file)return;
   try{
    if(file.size>10*1024*1024)throw Error('Plik przekracza 10 MB');
    const raw=JSON.parse(await file.text()),next=validateBackup(raw);
+   if(generation!==workspaceGeneration)return;
    pendingBackup={snapshot:next,filename:file.name,mode};showBackupPreview();
-  }catch(e){pendingBackup=null;alert('Plik nie przeszedł kontroli: '+String(e?.message||e))}
+  }catch(e){if(generation!==workspaceGeneration)return;pendingBackup=null;alert('Plik nie przeszedł kontroli: '+String(e?.message||e))}
  };
  input.click();
 }
 async function recoverPrevious(){
+ const generation=workspaceGeneration;
  try{
   const raw=await readRecovery();
+  if(generation!==workspaceGeneration)return;
   if(!raw){toast('Nie ma jeszcze lokalnego punktu przywracania.');return}
   const data=validateBackup(raw);
   pendingBackup={snapshot:data,filename:'Poprzedni zapis z tego urządzenia',mode:'recovery'};
   showBackupPreview();
- }catch(e){alert('Nie można odczytać poprzedniego zapisu: '+String(e.message||e))}
+ }catch(e){if(generation!==workspaceGeneration)return;alert('Nie można odczytać poprzedniego zapisu: '+String(e.message||e))}
 }
 let backupApplying=false;
 async function applyBackup(){
@@ -2694,8 +2777,10 @@ async function applyBackup(){
   return;
  }
  backupApplying=true;
+ const generation=workspaceGeneration;
  try{
   const restored=structuredClone(data.snapshot),ok=await save(restored,true);
+  if(generation!==workspaceGeneration)return;
   if(!ok){alert('Nie udało się zapisać przywracanych danych. Obecny stan pozostawiono bez zmian.');return}
   state=restored;
   pendingBackup=null;
@@ -2706,11 +2791,12 @@ async function applyBackup(){
  }finally{backupApplying=false}
 }
 function afterDataChange(msg,detailId){
+ const generation=workspaceGeneration;
  // Aktualizuj kalendarz w miejscu: bez animacji kartki i bez przewijania na górę.
  if(view==='calendar'&&!detailId){
   const persisted=save();
   refreshCalendarPanel();
-  if(msg)void persisted.then(ok=>{if(ok)toast(msg)});
+  if(msg)void persisted.then(ok=>{if(ok&&generation===workspaceGeneration)toast(msg)});
   return;
  }
  // Aktualizacja etapów odświeża całą kartę projektu. Nie może jednak
@@ -2746,7 +2832,7 @@ function afterDataChange(msg,detailId){
   window.scrollTo(oldPageX,oldPageY);
  }
  // Potwierdzamy udany zapis dopiero po zatwierdzeniu go przez pamięć.
- if(msg)void persisted.then(ok=>{if(ok)toast(msg)});
+ if(msg)void persisted.then(ok=>{if(ok&&generation===workspaceGeneration)toast(msg)});
 }
 
 /* MANU 13.6 — gest Wstecz na Androidzie, bez przeładowania SPA i bez zmian bazy. */
@@ -2833,7 +2919,7 @@ function armManuBackGuard(){
  }
 }
 function onManuBack(event){
- if(!manuBackGuardReady)return;
+ if(workspaceSwitching||!manuBackGuardReady)return;
  if(manuPendingHistoryTrim){
   const after=manuPendingHistoryTrim.after;manuPendingHistoryTrim=null;
   if(typeof after==='function')window.setTimeout?.(after,0);return;
@@ -2911,7 +2997,7 @@ function initManuBackGuard(){
  }
 }
 
-function handleAction(b){let action=b.dataset.action,id=b.dataset.id;
+function handleAction(b){if(workspaceSwitching)return;let action=b.dataset.action,id=b.dataset.id;
  if(demoSession && (String(action).startsWith('cloud-')||String(action).startsWith('gallery-')
    ||['export','import','backup-check','backup-recovery','backup-apply','clear',
        'storage-persist','pwa-reload','install','pwa-check-update','offline-check','security-audit'].includes(action))){
@@ -3052,6 +3138,7 @@ case 'quote-delete':{
   if(!q||!confirm('Usunąć wycenę '+q.number+'? Jej kopię można odzyskać tylko z kopii JSON.'))break;
   const previousQuotes=structuredClone(state.quotes),top=window.scrollY;
   state.quotes=state.quotes.filter(x=>x.id!==id);
+  const generation=workspaceGeneration;
   quoteDeletePending=true;
   render();window.scrollTo(0,top);
   void (async()=>{
@@ -3059,6 +3146,7 @@ case 'quote-delete':{
    try{saved=await save();}
    catch(e){console.error('MANU: usuwanie wyceny',e)}
    finally{quoteDeletePending=false}
+   if(generation!==workspaceGeneration)return;
    if(!saved){
     state.quotes=previousQuotes;
     render();window.scrollTo(0,top);
@@ -3149,7 +3237,7 @@ case 'ui-quick-move':{
 case 'offline-check':void checkOfflineReadiness();break;case 'security-audit':void runSecurityAudit();break;case 'compat-check':void compatRun();break;
 case 'pwa-reload':void reloadPwaSafely();break;
 }}
-async function handleSubmit(form){let data=new FormData(form),id=form.dataset.id;switch(form.id){case 'client-form':{const existing=state.clients.find(c=>c.id===id);const name=String(data.get('name')||'').trim().slice(0,120);const email=String(data.get('email')||'').trim().slice(0,180);if(!name){alert('Podaj nazwę klienta.');return;}if(email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){alert('Sprawdź adres e-mail.');return;}if(!existing&&state.clients.length>=5000){alert('Osiągnięto limit kart klientów.');return;}const fields={name,company:String(data.get('company')||'').trim().slice(0,120),email,phone:String(data.get('phone')||'').trim().slice(0,50),address:String(data.get('address')||'').trim().slice(0,280),notes:String(data.get('notes')||'').trim().slice(0,2500)};let client;if(existing){Object.assign(existing,fields);client=existing;}else{client={...fields,id:uid(),createdAt:now()};state.clients.push(client);}for(const p of state.projects)if(p.clientId===client.id)p.client=client.name;closeModal();afterDataChange(existing?'Zaktualizowano kartę klienta':'Dodano klienta');
+async function handleSubmit(form){if(workspaceSwitching)return;let data=new FormData(form),id=form.dataset.id;switch(form.id){case 'client-form':{const existing=state.clients.find(c=>c.id===id);const name=String(data.get('name')||'').trim().slice(0,120);const email=String(data.get('email')||'').trim().slice(0,180);if(!name){alert('Podaj nazwę klienta.');return;}if(email&&!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){alert('Sprawdź adres e-mail.');return;}if(!existing&&state.clients.length>=5000){alert('Osiągnięto limit kart klientów.');return;}const fields={name,company:String(data.get('company')||'').trim().slice(0,120),email,phone:String(data.get('phone')||'').trim().slice(0,50),address:String(data.get('address')||'').trim().slice(0,280),notes:String(data.get('notes')||'').trim().slice(0,2500)};let client;if(existing){Object.assign(existing,fields);client=existing;}else{client={...fields,id:uid(),createdAt:now()};state.clients.push(client);}for(const p of state.projects)if(p.clientId===client.id)p.client=client.name;closeModal();afterDataChange(existing?'Zaktualizowano kartę klienta':'Dodano klienta');
  if(manuPendingHistoryTrim)manuPendingHistoryTrim.after=()=>clientDetail(client.id);
  else clientDetail(client.id);
  break;}case 'quote-form':{
@@ -3180,6 +3268,7 @@ async function handleSubmit(form){let data=new FormData(form),id=form.dataset.id
  // Nie potwierdzaj zapisu i nie zamykaj formularza, zanim baza go zatwierdzi.
  // Jeśli zapis się nie uda, przywróć poprzedni rejestr i zachowaj otwarty formularz.
  const submitButton=form.querySelector('button[type="submit"]');
+ const generation=workspaceGeneration;
  quoteSubmissionPending=true;
  if(submitButton)submitButton.disabled=true;
  let saved=false;
@@ -3189,6 +3278,7 @@ async function handleSubmit(form){let data=new FormData(form),id=form.dataset.id
   quoteSubmissionPending=false;
   if(submitButton)submitButton.disabled=false;
  }
+ if(generation!==workspaceGeneration)return;
  if(!saved){
   state.quotes=previousQuotes;
   state.quoteCounters=previousCounters;
@@ -3198,7 +3288,7 @@ async function handleSubmit(form){let data=new FormData(form),id=form.dataset.id
  const scrollY=window.scrollY;
  closeModal();view='quotes';render();window.scrollTo(0,scrollY);
  // Tworzenie podglądu dopiero po cofnięciu wpisu formularza.
- const openSavedQuote=()=>{quotePreview(quote.id);toast(existing?'Zapisano zmiany wyceny':'Zapisano nową wycenę')};
+ const openSavedQuote=()=>{if(generation!==workspaceGeneration)return;quotePreview(quote.id);toast(existing?'Zapisano zmiany wyceny':'Zapisano nową wycenę')};
  if(manuPendingHistoryTrim)manuPendingHistoryTrim.after=openSavedQuote;
  else openSavedQuote();
  break;
@@ -3363,7 +3453,7 @@ function events(){
    e.preventDefault();
    if(!requestManuGalleryPreviewClose())window.MANUGallery.closePreview();
    return;
-  }if(e.key==='Escape'&&$('.modal'))dismissCurrentModal();if((e.key==='Enter'||e.key===' ')&&e.target.matches('[role="button"][data-action]')){e.preventDefault();handleAction(e.target)}});document.addEventListener('submit',e=>{if(e.target.id==='template-form'){e.preventDefault();window.MANUTemplates?.submit?.(e.target);return;}if(e.target.id==='gallery-photo-form'||e.target.id==='gallery-edit-form'){e.preventDefault();void window.MANUGallery?.submit?.(e.target);return;}if(!['project-form','expense-form','participant-form','task-form','stage-form','work-entry-form','work-note-form','payment-form','workshop-material-form','reminder-form','quote-form','client-form'].includes(e.target.id))return;e.preventDefault();handleSubmit(e.target)});document.addEventListener('input',e=>{if(e.target.closest?.('#project-form'))scheduleProjectDraft();if(e.target.classList?.contains('manu-form-invalid')&&e.target.validity?.valid)e.target.classList.remove('manu-form-invalid');if(e.target.id==='template-search'){window.MANUTemplates?.searchChanged?.(e.target.value);return;}if(e.target.closest?.('#quote-form')&&(e.target.matches('input')||e.target.matches('textarea')))refreshQuoteTotal();if(e.target.id==='client-search'){clientSearch=e.target.value;listVisible.clients=LIST_BATCH_SIZE;const list=$('#client-list');if(list)list.innerHTML=renderClientList();}if(e.target.id==='search-projects'){search=e.target.value;listVisible.projects=LIST_BATCH_SIZE;let list=$('#project-list');if(list)list.innerHTML=renderProjectGrid()}if(e.target.closest?.('#project-form .travel-fields'))syncTravelFields();if(e.target.closest?.('#project-form')&&e.target.matches?.('input[name="capacity"],input[name="participantFee"]'))syncWorkshopPotential()});document.addEventListener('change',e=>{
+  }if(e.key==='Escape'&&$('.modal'))dismissCurrentModal();if((e.key==='Enter'||e.key===' ')&&e.target.matches('[role="button"][data-action]')){e.preventDefault();handleAction(e.target)}});document.addEventListener('submit',e=>{if(workspaceSwitching)return;if(e.target.id==='template-form'){e.preventDefault();window.MANUTemplates?.submit?.(e.target);return;}if(e.target.id==='gallery-photo-form'||e.target.id==='gallery-edit-form'){e.preventDefault();void window.MANUGallery?.submit?.(e.target);return;}if(!['project-form','expense-form','participant-form','task-form','stage-form','work-entry-form','work-note-form','payment-form','workshop-material-form','reminder-form','quote-form','client-form'].includes(e.target.id))return;e.preventDefault();handleSubmit(e.target)});document.addEventListener('input',e=>{if(e.target.closest?.('#project-form'))scheduleProjectDraft();if(e.target.classList?.contains('manu-form-invalid')&&e.target.validity?.valid)e.target.classList.remove('manu-form-invalid');if(e.target.id==='template-search'){window.MANUTemplates?.searchChanged?.(e.target.value);return;}if(e.target.closest?.('#quote-form')&&(e.target.matches('input')||e.target.matches('textarea')))refreshQuoteTotal();if(e.target.id==='client-search'){clientSearch=e.target.value;listVisible.clients=LIST_BATCH_SIZE;const list=$('#client-list');if(list)list.innerHTML=renderClientList();}if(e.target.id==='search-projects'){search=e.target.value;listVisible.projects=LIST_BATCH_SIZE;let list=$('#project-list');if(list)list.innerHTML=renderProjectGrid()}if(e.target.closest?.('#project-form .travel-fields'))syncTravelFields();if(e.target.closest?.('#project-form')&&e.target.matches?.('input[name="capacity"],input[name="participantFee"]'))syncWorkshopPotential()});document.addEventListener('change',e=>{
  if(e.target.id==='payment-control-filter'){
   paymentControlFilter=['all','late','soon','none'].includes(e.target.value)?e.target.value:'all';
   paymentControlVisible=12;
@@ -3474,10 +3564,10 @@ function startIntro(){
  window.setTimeout(dismissIntro,1760);
 }
 async function applyCloudSnapshot(data,expectedLastSaved=null){
- if(demoSession)return false;
- const incoming=validateBackup(data);
+ if(demoSession||workspaceSwitching)return false;
+ const generation=workspaceGeneration,incoming=validateBackup(data);
  await writeQueue;
- if(demoSession)return false;
+ if(demoSession||generation!==workspaceGeneration)return false;
  // Nie wolno zastąpić danych, gdy lokalny zapis wciąż trwa lub zmienił się podczas pobierania.
  if(storageBlocked||pendingWrites>0||document.querySelector('.modal'))return false;
  if(expectedLastSaved!==null&&state.lastSaved!==expectedLastSaved)return false;
@@ -3485,7 +3575,8 @@ async function applyCloudSnapshot(data,expectedLastSaved=null){
  state=incoming;
  let saved;
  try{saved=await save();}
- catch(e){state=previous;render();throw e;}
+ catch(e){if(generation===workspaceGeneration){state=previous;render();}throw e;}
+ if(generation!==workspaceGeneration)return false;
  if(!saved){state=previous;render();return false;}
  // Po skutecznym zapisie nie cofamy danych, nawet gdy ekran wymaga ponownego załadowania.
  try{render();}
@@ -3495,6 +3586,7 @@ async function applyCloudSnapshot(data,expectedLastSaved=null){
 async function init(){
  window.MANUTemplates?.init?.({
   getState:()=>state,
+  workspaceGeneration:()=>workspaceGeneration,
   modal:(title,body)=>modal(title,body),
   closeModal:()=>dismissCurrentModal(),
   goProjects:()=>{view='projects';window.scrollTo(0,0);render();},
@@ -3505,6 +3597,7 @@ async function init(){
  });
  window.MANUGallery?.init?.({
   getState:()=>state,
+  workspaceGeneration:()=>workspaceGeneration,
   modal:(title,body)=>modal(title,body),
   render:()=>render(),
   projectDetail:id=>projectDetail(id),
@@ -3513,29 +3606,29 @@ async function init(){
   onPreviewOpen:()=>armManuGalleryPreviewHistory(),
   onPreviewClose:()=>requestManuGalleryPreviewClose()
  });
+ workspaceSwitching=true;
  events();
- await load();
- // Preferencje interfejsu nie modyfikują bazy, lecz wybierają pierwszą kartkę po uruchomieniu.
- view=uiPreferences.startView;
+ await openLocalStorage();
  applyUiAppearance();
- calendarSelected=localDay();calendarMonth=calendarSelected.slice(0,7);lastVisibleDay=calendarSelected;
- render();
- initManuBackGuard();
- void window.MANUCloud?.init?.({
+ const cloud=window.MANUCloud;
+ if(cloud?.init)void cloud.init({
+  selectWorkspace:switchWorkspace,
   getState:()=>state,
   isDemo:()=>!!demoSession,
+  isWorkspaceEmpty:()=>!hasStoredSnapshot&&!pendingWrites&&!storageBlocked&&!workspaceSwitching,
   waitForWrites:()=>writeQueue,
-  isStorageBlocked:()=>storageBlocked,
+  isStorageBlocked:()=>storageBlocked||workspaceSwitching,
   isBackupApplying:()=>backupApplying,
-  canReplace:()=>!demoSession&&!storageBlocked&&!backupApplying&&!document.querySelector('.modal, .cloud-password-details[open], #cloud-reset-password-form'),
+  canReplace:()=>!workspaceSwitching&&!demoSession&&!storageBlocked&&!backupApplying&&!document.querySelector('.modal, .cloud-password-details[open], #cloud-reset-password-form'),
   refresh:()=>{if(view==='settings')render();},
   refreshHome:()=>{if(view==='home')render();},
-  openSettings:()=>{view='settings';render();window.scrollTo(0,0);},
+  openSettings:()=>{view='settings';settingsTilesExpanded.add('account');render();window.scrollTo(0,0);},
   notify:message=>toast(message),
   applyCloud:applyCloudSnapshot
  });
+ else void switchWorkspace(null,null);
+ initManuBackGuard();
  window.setInterval?.(liveTimerRefresh,1000);
- if(storageBlocked)alert('MANU nie mogło bezpiecznie odczytać danych. Zapis został wstrzymany, aby nie nadpisać istniejącej bazy. Nie czyść pamięci telefonu. W Ustawieniach sprawdź poprzedni zapis albo przywróć sprawdzoną kopię JSON.');
  startIntro();
  if('serviceWorker' in navigator && location.protocol.startsWith('http')){
   pwaHadController=!!navigator.serviceWorker.controller;

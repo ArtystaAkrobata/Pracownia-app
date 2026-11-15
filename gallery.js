@@ -156,6 +156,7 @@ function handleAction(b){
 async function removePhoto(projectId,photoId){
  if(working)return;
  const p=getProject(projectId),photo=photoById(p,photoId);if(!photo)return;
+ const generation=bridge.workspaceGeneration?.();
  if(!bucketReady()){alert('Usuwanie zdjęć wymaga zalogowania i aktywnej synchronizacji.');return;}
  if(!confirm('Usunąć to zdjęcie z galerii i z chmury? Tej operacji nie można cofnąć przez kopię JSON.'))return;
  working=true;
@@ -163,18 +164,21 @@ async function removePhoto(projectId,photoId){
  try{
   p.photos=original.filter(item=>item.id!==photoId);
   const saved=await bridge.save();
+  if(generation!==bridge.workspaceGeneration?.())return;
   if(!saved){p.photos=original;throw Error('Nie udało się zapisać galerii. Zdjęcia nie usunięto z chmury.');}
   try{await window.MANUCloud.galleryRemove(photo.path);}
-  catch(e){bridge.toast('Opis zdjęcia usunięty, ale plik pozostał w Storage. Sprawdź miejsce w Supabase.');}
+  catch(e){if(generation!==bridge.workspaceGeneration?.())return;bridge.toast('Opis zdjęcia usunięty, ale plik pozostał w Storage. Sprawdź miejsce w Supabase.');}
+  if(generation!==bridge.workspaceGeneration?.())return;
   bridge.render();
   bridge.projectDetail(projectId);
   bridge.toast('Usunięto zdjęcie z galerii.');
- }catch(e){alert(String(e.message||e));}
+ }catch(e){if(generation===bridge.workspaceGeneration?.())alert(String(e.message||e));}
  finally{working=false;}
 }
 async function submit(form){
  if(working)return;
  const id=form.dataset.id,p=getProject(id);if(!p)return;
+ const generation=bridge.workspaceGeneration?.();
  working=true;
  const button=form.querySelector('[type="submit"]');
  if(button){button.disabled=true;button.textContent='Zapisywanie zdjęcia…';}
@@ -185,6 +189,7 @@ async function submit(form){
    photo.kind=kinds[form.elements.kind.value]?form.elements.kind.value:'final';
    photo.caption=String(form.elements.caption.value||'').trim().slice(0,200);
    const saved=await bridge.save();
+   if(generation!==bridge.workspaceGeneration?.())return;
    if(!saved){Object.assign(photo,before);throw Error('Nie można zapisać opisu zdjęcia.');}
    bridge.render();bridge.projectDetail(id);bridge.toast('Zapisano opis fotografii.');
   }else{
@@ -193,7 +198,9 @@ async function submit(form){
    const file=form.elements.photo.files?.[0];
    if(!file)throw Error('Wybierz zdjęcie.');
    const blob=await compressedImage(file);
+   if(generation!==bridge.workspaceGeneration?.())return;
    const uploaded=await window.MANUCloud.galleryUpload(id,blob);
+   if(generation!==bridge.workspaceGeneration?.())return;
    const photo={
     id:uploaded.id,path:uploaded.path,
     kind:kinds[form.elements.kind.value]?form.elements.kind.value:'final',
@@ -203,6 +210,7 @@ async function submit(form){
    p.photos=p.photos||[];
    p.photos.push(photo);
    const saved=await bridge.save();
+   if(generation!==bridge.workspaceGeneration?.())return;
    if(!saved){
     p.photos=p.photos.filter(x=>x.id!==photo.id);
     try{await window.MANUCloud.galleryRemove(uploaded.path);}catch(e){}
@@ -211,7 +219,7 @@ async function submit(form){
    bridge.render();bridge.projectDetail(id);bridge.toast('Zdjęcie zapisane w prywatnej galerii.');
   }
  }catch(e){
-  alert('Nie udało się zapisać zdjęcia: '+String(e?.message||e));
+  if(generation===bridge.workspaceGeneration?.())alert('Nie udało się zapisać zdjęcia: '+String(e?.message||e));
  }finally{
   working=false;
   if(button?.isConnected){button.disabled=false;button.textContent='Zapisz zdjęcie';}

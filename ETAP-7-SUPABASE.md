@@ -22,7 +22,7 @@ Bez konfiguracji Supabase **MANU nadal działa lokalnie**. Nie usuwać danych pr
 - Polityki RLS ograniczają każdy odczyt i zapis do właściciela wiersza.
 - Kopie danych JSON w chmurze nie są szyfrowane end-to-end; administrator projektu Supabase ma dostęp do bazy. Przed udostępnianiem MANU innym użytkownikom trzeba przygotować politykę prywatności i zasady przetwarzania danych uczestników/klientów.
 - Zmiana wersji z innego urządzenia nie nadpisuje lokalnych zmian automatycznie: aplikacja zatrzymuje synchronizację i prosi o wybór. Wybór „Wyślij” może zastąpić wersję w chmurze; pobierz kopie obu stron przed decyzją.
-- Wylogowanie **nie usuwa lokalnych danych** z przeglądarki. Na współdzielonych urządzeniach nie traktuj go jako ochrony dostępu do wcześniej zapisanych lokalnych danych.
+- Od MANU 3.29.4 wylogowanie zamyka notes konta i **nie usuwa jego zapisu** z przeglądarki. Dane są oddzielone w aplikacji, ale zapis lokalny nie jest szyfrowany.
 - Automatyczne wysyłanie działa dopiero po świadomym powiązaniu danych z kontem. Do tego momentu wszystko zostaje lokalne.
 
 ## Ograniczenia wersji 3.2.0

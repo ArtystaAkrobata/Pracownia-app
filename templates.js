@@ -251,9 +251,10 @@ async function deleteTemplate(id){
  const templates=api.getState().templates,index=templates.findIndex(x=>x.id===id);
  if(index<0)return;
  busy=true;
- const removed=templates.splice(index,1)[0];
+ const generation=api.workspaceGeneration?.(),removed=templates.splice(index,1)[0];
  try{
   const saved=await api.save();
+  if(generation!==api.workspaceGeneration?.())return;
   if(!saved){
    templates.splice(index,0,removed);
    alert('Nie udało się usunąć szablonu z pamięci. Przywrócono go na liście.');
@@ -261,6 +262,7 @@ async function deleteTemplate(id){
   }
   api.afterSaved('Usunięto szablon. Projekty bez zmian.');
  }catch(e){
+  if(generation!==api.workspaceGeneration?.())return;
   templates.splice(index,0,removed);
   alert('Nie udało się usunąć szablonu. Nie zmieniono zapisanej listy.');
  }finally{busy=false}
@@ -309,7 +311,7 @@ async function submit(form){
  }
  const normalized=sanitize(obj);
  if(!normalized){alert('Nieprawidłowy szablon.');return}
- const records=api.getState().templates;
+ const generation=api.workspaceGeneration?.(),records=api.getState().templates;
  const previous=exists?structuredClone(exists):null;
  if(exists)Object.assign(exists,normalized);
  else records.push(normalized);
@@ -322,6 +324,7 @@ async function submit(form){
   busy=false;
   if(button?.isConnected)button.disabled=false;
  }
+ if(generation!==api.workspaceGeneration?.())return;
  if(!saved){
   // Nie zostawiamy niepotwierdzonych zmian w RAM, gdy zapis się nie uda.
   if(exists)Object.assign(exists,previous);
@@ -344,6 +347,6 @@ function searchChanged(value){
   list.innerHTML=renderCustomList(found);
  }
 }
-window.MANUTemplates={init:bridge=>{api=bridge},searchChanged,normalizeTemplates,
+window.MANUTemplates={init:bridge=>{api=bridge},resetSearch:()=>{search='';},searchChanged,normalizeTemplates,
  page,renderCustomList,allTemplates,findTemplate,newProjectDraft,seededCosts,seededStages,seededTasks,seededMaterials,fromProject,handleAction,submit};
 })();
